@@ -1,0 +1,423 @@
+package pulsarx
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+)
+
+type fakeMessage struct {
+	pulsar.Message
+	name string
+}
+
+// fakeConsumer records what happened to each message, in order.
+type fakeConsumer struct {
+	queue  chan pulsar.Message
+	ackErr error
+
+	mu     sync.Mutex
+	events []string
+}
+
+func (f *fakeConsumer) record(event string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, event)
+}
+
+func (f *fakeConsumer) history() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.events, " ")
+}
+
+func (f *fakeConsumer) Receive(ctx context.Context) (pulsar.Message, error) {
+	select {
+	case message := <-f.queue:
+		return message, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (f *fakeConsumer) Ack(m pulsar.Message) error {
+	f.record("ack:" + m.(fakeMessage).name)
+	return f.ackErr
+}
+
+func (f *fakeConsumer) Nack(m pulsar.Message) { f.record("nack:" + m.(fakeMessage).name) }
+func (f *fakeConsumer) Close()                { f.record("close") }
+
+type sendCallback = func(pulsar.MessageID, *pulsar.ProducerMessage, error)
+
+// fakeProducer keeps the callbacks, so that a test decides when and how each
+// output is confirmed.
+type fakeProducer struct {
+	pending chan sendCallback
+	onClose func()
+}
+
+func (f *fakeProducer) SendAsync(ctx context.Context, _ *pulsar.ProducerMessage, done sendCallback) {
+	select {
+	case f.pending <- done:
+	case <-ctx.Done():
+		done(nil, nil, ctx.Err())
+	}
+}
+
+func (f *fakeProducer) Close() {
+	if f.onClose != nil {
+		f.onClose()
+	}
+}
+
+func (f *fakeProducer) answer(err error) { (<-f.pending)(nil, nil, err) }
+
+type fixture struct {
+	metrics     *Metrics
+	client      *Client
+	consumer    *Consumer
+	producer    *Producer
+	rawConsumer *fakeConsumer
+	rawProducer *fakeProducer
+}
+
+func newFixture() *fixture {
+	f := &fixture{
+		metrics:     NewMetrics(prometheus.NewRegistry()),
+		rawConsumer: &fakeConsumer{queue: make(chan pulsar.Message, 100)},
+		rawProducer: &fakeProducer{pending: make(chan sendCallback, 100)},
+	}
+	logger := slog.New(slog.DiscardHandler)
+	f.client = newClient(&fakeClient{}, logger, Options{Metrics: f.metrics})
+	f.consumer = newConsumer(f.rawConsumer, logger, f.metrics.consumer("example"))
+	f.producer = newProducer(f.rawProducer, logger, f.metrics.producer("example-topic"))
+	f.client.consumers = []*Consumer{f.consumer}
+	f.client.producers = []*Producer{f.producer}
+	return f
+}
+
+func (f *fixture) receive(t *testing.T, name string) *Input {
+	t.Helper()
+	f.rawConsumer.queue <- fakeMessage{name: name}
+	input, err := f.consumer.Receive(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input
+}
+
+func (f *fixture) outputs(count int) []Output {
+	outputs := make([]Output, count)
+	for i := range outputs {
+		outputs[i] = Output{f.producer, &pulsar.ProducerMessage{}}
+	}
+	return outputs
+}
+
+func (f *fixture) write(t *testing.T, inputs []*Input, outputs int) {
+	t.Helper()
+	if err := Write(t.Context(), inputs, f.outputs(outputs)...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fixture) expectHistory(t *testing.T, want string) {
+	t.Helper()
+	if got := f.rawConsumer.history(); got != want {
+		t.Errorf("got history %q, want %q", got, want)
+	}
+}
+
+func (f *fixture) expectMetrics(t *testing.T, received, written, failed, dropped, acknowledged, redelivered, inProgress float64) {
+	t.Helper()
+	in, out := f.consumer.metrics, f.producer.metrics
+	for _, m := range []struct {
+		name  string
+		value prometheus.Collector
+		want  float64
+	}{
+		{"received", in.received, received}, {"written", out.written, written}, {"failed", out.failed, failed},
+		{"dropped", in.dropped, dropped}, {"acknowledged", in.acknowledged, acknowledged},
+		{"redelivered", in.redelivered, redelivered}, {"in progress", in.inProgress, inProgress},
+	} {
+		if got := testutil.ToFloat64(m.value); got != m.want {
+			t.Errorf("metric %s: got %v, want %v", m.name, got, m.want)
+		}
+	}
+}
+
+func TestAcknowledgedOnceAfterTheLastConfirmation(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.write(t, []*Input{f.receive(t, "a")}, 3)
+	for range 2 {
+		f.rawProducer.answer(nil)
+		f.expectHistory(t, "")
+	}
+	f.expectMetrics(t, 1, 2, 0, 0, 0, 0, 1)
+	f.rawProducer.answer(nil)
+	f.expectHistory(t, "ack:a")
+	f.expectMetrics(t, 1, 3, 0, 0, 1, 0, 0)
+}
+
+func TestRepeatedConfirmationCountsOnce(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.write(t, []*Input{f.receive(t, "a")}, 2)
+	first := <-f.rawProducer.pending
+	first(nil, nil, nil)
+	first(nil, nil, nil)
+	f.expectHistory(t, "")
+	f.rawProducer.answer(nil)
+	f.expectHistory(t, "ack:a")
+}
+
+func TestAnyFailedOutputMeansRedelivery(t *testing.T) {
+	t.Parallel()
+	for failing := range 3 {
+		f := newFixture()
+		f.write(t, []*Input{f.receive(t, "a")}, 3)
+		for i := range 3 {
+			var err error
+			if i == failing {
+				err = errors.New("refused")
+			}
+			f.rawProducer.answer(err)
+		}
+		f.expectHistory(t, "nack:a")
+		f.expectMetrics(t, 1, 2, 1, 0, 0, 1, 0)
+	}
+}
+
+func TestSharedOutput(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		err  error
+		want string
+	}{{nil, "ack:a ack:b ack:c"}, {errors.New("refused"), "nack:a nack:b nack:c"}} {
+		f := newFixture()
+		inputs := []*Input{f.receive(t, "a"), f.receive(t, "b"), f.receive(t, "c")}
+		f.write(t, inputs, 1)
+		clear(inputs) // the caller may reuse its slice
+		f.expectHistory(t, "")
+		f.rawProducer.answer(tt.err)
+		f.expectHistory(t, tt.want)
+	}
+}
+
+func TestDrop(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	if err := f.receive(t, "a").Drop(); err != nil {
+		t.Fatal(err)
+	}
+	f.expectHistory(t, "ack:a")
+	f.expectMetrics(t, 1, 0, 0, 1, 1, 0, 0)
+}
+
+func TestWriteRefusesMistakes(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	a, b := f.receive(t, "a"), f.receive(t, "b")
+	for name, err := range map[string]error{
+		"no inputs":        Write(t.Context(), nil, f.outputs(1)...),
+		"no outputs":       Write(t.Context(), []*Input{a}),
+		"no message":       Write(t.Context(), []*Input{a}, Output{Producer: f.producer}),
+		"no producer":      Write(t.Context(), []*Input{a}, Output{Message: &pulsar.ProducerMessage{}}),
+		"same input twice": Write(t.Context(), []*Input{a, a}, f.outputs(1)...),
+	} {
+		if err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+	if err := b.Drop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(t.Context(), []*Input{a, b}, f.outputs(1)...); !errors.Is(err, ErrAlreadyUsed) {
+		t.Errorf("got %v", err)
+	}
+	if err := b.Drop(); !errors.Is(err, ErrAlreadyUsed) {
+		t.Errorf("got %v", err)
+	}
+	if len(f.rawProducer.pending) != 0 {
+		t.Error("something was sent")
+	}
+	// The refused calls did not use up the first input.
+	f.write(t, []*Input{a}, 1)
+	f.rawProducer.answer(nil)
+	f.expectHistory(t, "ack:b ack:a")
+}
+
+func TestFailedAcknowledgementIsNotCounted(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.rawConsumer.ackErr = errors.New("connection lost")
+	f.write(t, []*Input{f.receive(t, "a")}, 1)
+	f.rawProducer.answer(nil)
+	f.expectMetrics(t, 1, 1, 0, 0, 0, 0, 0)
+}
+
+func TestFullQueueStopsWaitingWithTheContext(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.rawProducer.pending = make(chan sendCallback) // always full
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := Write(ctx, []*Input{f.receive(t, "a")}, f.outputs(1)...); err != nil {
+		t.Fatal(err)
+	}
+	f.expectHistory(t, "nack:a")
+}
+
+func TestShutdownWaitsForMessagesInProgress(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.rawProducer.onClose = func() { f.rawConsumer.record("close-producer") }
+	f.write(t, []*Input{f.receive(t, "a")}, 1)
+	held := f.receive(t, "b")
+
+	result := make(chan error, 1)
+	go func() { result <- Shutdown(t.Context(), f.client) }()
+	if _, err := f.consumer.Receive(t.Context()); !errors.Is(err, ErrStopped) {
+		t.Errorf("receiving during shutdown: %v", err)
+	}
+	f.rawProducer.answer(nil)
+	select {
+	case <-result:
+		t.Fatal("did not wait for the second message")
+	case <-time.After(50 * time.Millisecond):
+	}
+	f.write(t, []*Input{held}, 1) // still allowed to finish
+	f.rawProducer.answer(nil)
+	if err := <-result; err != nil {
+		t.Error(err)
+	}
+	f.expectHistory(t, "ack:a ack:b close close-producer")
+}
+
+func TestShutdownGivesUpInTime(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.write(t, []*Input{f.receive(t, "a")}, 1)
+	held := f.receive(t, "b")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	err := Shutdown(ctx, f.client)
+	if err == nil || !strings.Contains(err.Error(), "2 messages did not finish") {
+		t.Errorf("got %v", err)
+	}
+	// Too late: nothing may be acknowledged any more.
+	f.rawProducer.answer(nil)
+	if err := held.Drop(); !errors.Is(err, ErrStopped) {
+		t.Errorf("got %v", err)
+	}
+	if err := Write(t.Context(), []*Input{held}, f.outputs(1)...); !errors.Is(err, ErrStopped) {
+		t.Errorf("got %v", err)
+	}
+	f.expectHistory(t, "close")
+}
+
+func TestShutdownReleasesABlockedWrite(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.rawProducer.pending = make(chan sendCallback) // always full
+	input := f.receive(t, "a")
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		Write(context.Background(), []*Input{input}, f.outputs(1)...)
+	}()
+	eventually(t, time.Second, "the write to start", input.used.Load)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := Shutdown(ctx, f.client); err == nil {
+		t.Error("expected an unfinished message")
+	}
+	<-returned
+}
+
+func TestShutdownDoesNotHangWhenClosingBlocks(t *testing.T) {
+	saved := closeTimeout
+	closeTimeout = 50 * time.Millisecond
+	defer func() { closeTimeout = saved }()
+	f := newFixture()
+	release := make(chan struct{})
+	defer close(release)
+	f.rawProducer.onClose = func() { <-release }
+	if err := Shutdown(t.Context(), f.client); err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Errorf("got %v", err)
+	}
+}
+
+// TestNothingIsLostUnderLoad stops while many goroutines work, with some
+// outputs failing. Every input must be acknowledged, given back or untouched.
+func TestNothingIsLostUnderLoad(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	const total = 2000
+	f.rawConsumer.queue = make(chan pulsar.Message, total)
+	for range total {
+		f.rawConsumer.queue <- fakeMessage{name: "m"}
+	}
+	stopAnswers := make(chan struct{})
+	var answers, workers sync.WaitGroup
+	answers.Go(func() {
+		for i := 0; ; i++ {
+			select {
+			case done := <-f.rawProducer.pending:
+				var err error
+				if i%7 == 0 {
+					err = errors.New("refused")
+				}
+				done(nil, nil, err)
+			case <-stopAnswers:
+				return
+			}
+		}
+	})
+	for worker := range 8 {
+		workers.Go(func() {
+			for i := 0; ; i++ {
+				input, err := f.consumer.Receive(context.Background())
+				if err != nil {
+					return
+				}
+				if i%5 == 0 {
+					err = input.Drop()
+				} else {
+					err = Write(context.Background(), []*Input{input}, f.outputs(1+worker%3)...)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	eventually(t, 5*time.Second, "some messages", func() bool { return len(f.rawConsumer.queue) < total/2 })
+	if err := Shutdown(t.Context(), f.client); err != nil {
+		t.Error(err)
+	}
+	workers.Wait()
+	close(stopAnswers)
+	answers.Wait()
+
+	in := f.consumer.metrics
+	received := testutil.ToFloat64(in.received)
+	settled := testutil.ToFloat64(in.acknowledged) + testutil.ToFloat64(in.redelivered)
+	if received == 0 || received != settled || testutil.ToFloat64(in.inProgress) != 0 {
+		t.Errorf("received %v, settled %v, in progress %v", received, settled, testutil.ToFloat64(in.inProgress))
+	}
+	if !strings.HasSuffix(f.rawConsumer.history(), "close") {
+		t.Error("something happened after closing the consumer")
+	}
+}

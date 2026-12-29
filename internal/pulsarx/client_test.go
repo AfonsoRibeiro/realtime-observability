@@ -1,0 +1,276 @@
+package pulsarx
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"log/slog"
+	"net"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/AfonsoRibeiro/realtime-observability/internal/config"
+)
+
+func testOptions(logs *logBuffer) Options {
+	return Options{
+		Logger:           slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Metrics:          NewMetrics(prometheus.NewRegistry()),
+		OperationTimeout: 5 * time.Second,
+	}
+}
+
+func TestConnectionRules(t *testing.T) {
+	t.Parallel()
+	ca := newAuthority("ca")
+	valid := tlsSettings(t, "pulsar+ssl://localhost:6651", ca.issue("client"), ca)
+	other := filepath.Join(t.TempDir(), "other.key")
+	writeFile(t, other, ca.issue("other").key)
+
+	tests := []struct {
+		name        string
+		change      func(*config.Connection)
+		wantError   string // empty when accepted
+		wantWarning bool
+	}{
+		{"complete", func(*config.Connection) {}, "", false},
+		{"several hosts", func(c *config.Connection) { c.PulsarURL = "pulsar+ssl://a:6651,b:6651" }, "", false},
+		{"unencrypted", func(c *config.Connection) { c.PulsarURL = "pulsar://a:6650" }, "SOURCE_PULSAR_URL is not encrypted", false},
+		{"unencrypted in capitals", func(c *config.Connection) { c.PulsarURL = "PULSAR://a:6650" }, "not encrypted", false},
+		{"unencrypted but allowed", func(c *config.Connection) {
+			*c = config.Connection{Name: "source", PulsarURL: "pulsar://a:6650", AllowInsecure: true}
+		}, "", true},
+		{"unverified but allowed", func(c *config.Connection) {
+			*c = config.Connection{Name: "source", PulsarURL: "pulsar+ssl://a:6651", AllowInsecure: true}
+		}, "", true},
+		{"HTTP", func(c *config.Connection) { c.PulsarURL = "https://a" }, "must start with pulsar+ssl://", false},
+		{"HTTP is never allowed", func(c *config.Connection) { c.PulsarURL, c.AllowInsecure = "http://a", true }, "must start with", false},
+		{"no scheme", func(c *config.Connection) { c.PulsarURL = "a:6651" }, "must look like", false},
+		{"credentials", func(c *config.Connection) { c.PulsarURL = "pulsar+ssl://user:do-not-show-me@a:6651" }, "must not contain a user", false},
+		{"no certificate", func(c *config.Connection) { c.TLSCertFile = "" }, "SOURCE_TLS_CERT_FILE is missing", false},
+		{"no key", func(c *config.Connection) { c.TLSKeyFile = "" }, "SOURCE_TLS_KEY_FILE is missing", false},
+		{"no CA", func(c *config.Connection) { c.TLSCAFile = "" }, "SOURCE_TLS_CA_FILE is missing", false},
+		{"key of another certificate", func(c *config.Connection) { c.TLSKeyFile = other }, "cannot use SOURCE_TLS_CERT_FILE and SOURCE_TLS_KEY_FILE", false},
+		{"missing file", func(c *config.Connection) { c.TLSCertFile = "/does/not/exist" }, "/does/not/exist", false},
+		{"CA file without certificates", func(c *config.Connection) { c.TLSCAFile = other }, "no certificate found", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			settings, logs := valid, &logBuffer{}
+			tt.change(&settings)
+			client, err := Connect(settings, testOptions(logs))
+			if client != nil {
+				client.raw.Close()
+			}
+			if tt.wantError == "" && err != nil || tt.wantError != "" && (err == nil || !strings.Contains(err.Error(), tt.wantError)) {
+				t.Errorf("got error %v, want %q", err, tt.wantError)
+			}
+			if got := strings.Contains(logs.String(), "insecure connection"); got != tt.wantWarning {
+				t.Errorf("warning: got %t, want %t", got, tt.wantWarning)
+			}
+			if err != nil && strings.Contains(err.Error()+logs.String(), "do-not-show-me") {
+				t.Error("the password in the address was shown")
+			}
+		})
+	}
+}
+
+// tlsServer accepts TLS connections and records who connected. It does not
+// speak Pulsar, so the client keeps connecting again until its time limit.
+type tlsServer struct {
+	port string
+
+	mu      sync.Mutex
+	config  *tls.Config
+	clients []string
+}
+
+func newTLSServer(t *testing.T, server identity, trusted *authority) *tlsServer {
+	t.Helper()
+	socket, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { socket.Close() })
+	_, port, _ := net.SplitHostPort(socket.Addr().String())
+	s := &tlsServer{port: port}
+	s.use(server, trusted)
+	go func() {
+		for {
+			conn, err := socket.Accept()
+			if err != nil {
+				return
+			}
+			go s.handle(conn)
+		}
+	}()
+	return s
+}
+
+func (s *tlsServer) use(server identity, trusted *authority) {
+	pool := x509.NewCertPool()
+	pool.AddCert(trusted.cert)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.config = &tls.Config{
+		Certificates: []tls.Certificate{must(tls.X509KeyPair(server.cert, server.key))},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    pool,
+	}
+}
+
+func (s *tlsServer) handle(conn net.Conn) {
+	defer conn.Close()
+	s.mu.Lock()
+	secure := tls.Server(conn, s.config)
+	s.mu.Unlock()
+	secure.SetDeadline(time.Now().Add(5 * time.Second))
+	if secure.Handshake() == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.clients = append(s.clients, secure.ConnectionState().PeerCertificates[0].Subject.CommonName)
+	}
+}
+
+func (s *tlsServer) sawClient(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, client := range s.clients {
+		if client == name {
+			return true
+		}
+	}
+	return false
+}
+
+// tryToSubscribe keeps the client connecting in the background.
+func tryToSubscribe(t *testing.T, settings config.Connection, logs *logBuffer) {
+	t.Helper()
+	client, err := Connect(settings, testOptions(logs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.raw.Subscribe(pulsar.ConsumerOptions{Topic: "example-topic", SubscriptionName: "example"})
+	}()
+	t.Cleanup(func() {
+		client.raw.Close()
+		<-done
+	})
+}
+
+func TestRenewedCertificatesAreUsedByNewConnections(t *testing.T) {
+	t.Parallel()
+	oldCA, newCA := newAuthority("old CA"), newAuthority("new CA")
+	server := newTLSServer(t, oldCA.issue("server", "localhost"), oldCA)
+	settings := tlsSettings(t, "pulsar+ssl://localhost:"+server.port, oldCA.issue("old client"), oldCA)
+	tryToSubscribe(t, settings, &logBuffer{})
+	eventually(t, 4*time.Second, "the first certificate", func() bool { return server.sawClient("old client") })
+
+	// The client, the server and the CA are all renewed. The client is not restarted.
+	replaceFiles(t, settings, newCA.issue("new client"), newCA)
+	server.use(newCA.issue("server", "localhost"), newCA)
+	eventually(t, 4*time.Second, "the renewed certificate", func() bool { return server.sawClient("new client") })
+}
+
+func TestServerHostnameIsVerified(t *testing.T) {
+	t.Parallel()
+	ca := newAuthority("ca")
+	server := newTLSServer(t, ca.issue("server", "other.example"), ca)
+	settings := tlsSettings(t, "pulsar+ssl://localhost:"+server.port, ca.issue("client"), ca)
+	logs := &logBuffer{}
+	tryToSubscribe(t, settings, logs)
+	eventually(t, 4*time.Second, "a hostname error", func() bool {
+		return strings.Contains(logs.String(), "certificate is valid for other.example, not localhost")
+	})
+	if server.sawClient("client") {
+		t.Error("the connection was accepted")
+	}
+}
+
+// In a cluster each server is checked against its own name, not the first one.
+func TestEveryServerIsVerifiedByItsOwnName(t *testing.T) {
+	t.Parallel()
+	ca := newAuthority("ca")
+	server := newTLSServer(t, ca.issue("server", "localhost"), ca)
+	url := "pulsar+ssl://unused.invalid:6651,localhost:" + server.port
+	settings := tlsSettings(t, url, ca.issue("client"), ca)
+	tryToSubscribe(t, settings, &logBuffer{})
+	eventually(t, 4*time.Second, "a connection to the second server", func() bool { return server.sawClient("client") })
+}
+
+type fakeClient struct {
+	pulsar.Client
+	probe func() error
+}
+
+func (f *fakeClient) TopicPartitions(string) ([]string, error) { return nil, f.probe() }
+func (f *fakeClient) Close()                                   {}
+
+func TestReady(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var answer error
+	blocked := make(chan struct{})
+	block := false
+	set := func(err error, wait bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		answer, block = err, wait
+	}
+	raw := &fakeClient{probe: func() error {
+		mu.Lock()
+		err, wait := answer, block
+		mu.Unlock()
+		if wait {
+			<-blocked
+		}
+		return err
+	}}
+	options := testOptions(&logBuffer{})
+	options.ProbeInterval = 20 * time.Millisecond
+	client := newClient(raw, options.Logger, options)
+
+	if client.Ready() == nil {
+		t.Error("ready before connecting")
+	}
+	client.connected("example-topic")
+	if err := client.Ready(); err != nil {
+		t.Errorf("not ready after connecting: %v", err)
+	}
+	set(errors.New("connection refused"), false)
+	eventually(t, 2*time.Second, "not ready after a failure", func() bool { return client.Ready() != nil })
+	set(nil, false)
+	eventually(t, 2*time.Second, "ready again", func() bool { return client.Ready() == nil })
+	set(nil, true)
+	eventually(t, 2*time.Second, "not ready without an answer", func() bool { return client.Ready() != nil })
+	close(blocked)
+	set(nil, false)
+	eventually(t, 2*time.Second, "ready once it answers", func() bool { return client.Ready() == nil })
+	if err := Shutdown(t.Context(), client); err != nil {
+		t.Error(err)
+	}
+	if !errors.Is(client.Ready(), ErrStopped) {
+		t.Error("ready after shutdown")
+	}
+}
+
+func TestDebugLogsOfTheClientAreHidden(t *testing.T) {
+	t.Parallel()
+	logs := &logBuffer{}
+	logger := slog.New(atLeastInfo{testOptions(logs).Logger.Handler()}).With("a", 1).WithGroup("b")
+	logger.Debug("whole message")
+	logger.Info("useful")
+	if strings.Contains(logs.String(), "whole message") || !strings.Contains(logs.String(), "useful") {
+		t.Errorf("got:\n%s", logs.String())
+	}
+}
