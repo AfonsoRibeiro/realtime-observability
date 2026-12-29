@@ -5,3 +5,59 @@ Tools for aggregating, parsing and monitoring event streams in real time.
 Development follows [docs/development-workflow.md](docs/development-workflow.md).
 Architecture decisions are in [docs/architecture.md](docs/architecture.md).
 Deployment decisions are in [docs/deployment.md](docs/deployment.md).
+
+## Packages
+
+The programs do not exist yet. These are the packages they will share.
+
+| Package | Purpose |
+|---|---|
+| `internal/config` | Reads settings from flags and environment variables, and hides secrets |
+| `internal/telemetry` | JSON logs, metrics, health checks and optional profiling |
+| `internal/pulsarx` | Pulsar connections with client certificates, and message handling that does not lose messages |
+
+### Settings
+
+Every setting is a flag or an environment variable: `--source-tls-cert-file` is the same as `SOURCE_TLS_CERT_FILE`. The flag wins, then the variable, then the default. An empty variable counts as not set. A missing or invalid setting stops the program at start, and `--help` lists them all.
+
+Each connection has its own settings, starting with `SOURCE_` or `DEST_`:
+
+| Setting | Meaning |
+|---|---|
+| `SOURCE_PULSAR_URL` | Address, such as `pulsar+ssl://host:6651`. Required. |
+| `SOURCE_TLS_CERT_FILE`, `SOURCE_TLS_KEY_FILE` | Client certificate and private key, in PEM format |
+| `SOURCE_TLS_CA_FILE` | Trusted CA certificates, in PEM format |
+| `SOURCE_ALLOW_INSECURE` | Accepts unencrypted addresses and unverified certificates. For local use only. |
+
+The three files are required unless insecure connections are allowed. They are read again for every new connection, so renewed certificates need no restart.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
+| `HTTP_PORT` | `7700` | Port of `/metrics`, `/healthz` (running) and `/readyz` (connected to Pulsar) |
+| `PROFILING_ENABLED` | `false` | Serves `/debug/pprof/`, only to the same machine or pod |
+| `PROFILING_PORT` | `6060` | Port of the profiles |
+
+### Messages
+
+A received message cannot be acknowledged directly. It is given to one of these, exactly once:
+
+- `Write` sends one or more outputs, for one or more inputs. The inputs are acknowledged when Pulsar has confirmed every output, and delivered again if any output fails.
+- `Drop` discards the input on purpose, and counts it. An input that produces no outputs is dropped.
+
+`Shutdown` stops receiving, waits for the messages in progress within a time limit, and closes the connections. Messages that did not finish are delivered again.
+
+Delivery is at least once: a failure can produce duplicates, but does not lose messages.
+
+## Tests
+
+The tests need Docker, Make, Go 1.21 or later, which downloads the exact version in `go.mod` by itself, and a C compiler such as `gcc`, which the Go race detector requires.
+
+| Command | What it runs |
+|---|---|
+| `make test` | Everything below. `make -j test` is faster. |
+| `make fmt-check`, `make vet` | Formatting and static checks |
+| `make test-unit` | Unit tests, with the race detector |
+| `make test-integration` | Tests against a real Pulsar in Docker, with certificates generated during the test |
+
+`make test-integration PULSAR_VERSION=x.y.z` tests with another version of Pulsar.
