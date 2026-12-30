@@ -5,8 +5,8 @@ GOFMT = $(shell $(GO) env GOROOT)/bin/gofmt
 # The program to work with, one of those in cmd/, and the version to give it.
 PROGRAM ?= parser
 VERSION ?= dev
-# The commit of the files, with "-dirty" if any of them has changes.
-COMMIT = $(shell git describe --always --exclude='*' --abbrev=40 --dirty)
+# The commit of the files, with "-dirty" if any of them changed or is not in git.
+COMMIT = $(shell git rev-parse HEAD)$(if $(shell git status --porcelain --untracked-files=normal),-dirty)
 IMAGE ?= realtime-observability/$(PROGRAM):$(VERSION)
 
 .PHONY: test fmt-check vet test-unit test-integration image image-check test-image tools-check
