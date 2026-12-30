@@ -79,7 +79,7 @@ func newTestPulsar(t *testing.T) *testPulsar {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	base := pulsartest.TopicPrefix + "parser-" + strings.ToLower(t.Name())
+	base := pulsartest.TopicPrefix + "parser-" + strings.ReplaceAll(strings.ToLower(t.Name()), "/", "-")
 	command := func(env []string) *exec.Cmd {
 		cmd := exec.Command(program)
 		cmd.Env = env
@@ -398,6 +398,113 @@ func TestIntegrationFailuresWithoutErrorTopic(t *testing.T) {
 	}
 }
 
+const sizeLimit = 5 << 20 // of the broker in the tests, for a message with its properties
+
+// expectMetrics waits, because an input is acknowledged before it is counted.
+func (run *process) expectMetrics(t *testing.T, lines ...string) {
+	t.Helper()
+	for _, line := range lines {
+		pulsartest.Eventually(t, 5*time.Second, line, func() bool { return strings.Contains(run.metrics(t), "\n"+line+"\n") })
+	}
+}
+
+func TestIntegrationTooLargeResults(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		errorTopic bool
+	}{{"with an error topic", true}, {"without", false}} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := newTestPulsar(t)
+			// The second result is only too large together with its properties.
+			inputs := payloads(`{"size":6000000}`, `{"size":`+strconv.Itoa(sizeLimit-12)+`}`, `{"size":1}`)
+			for _, input := range inputs {
+				input.Properties = map[string]string{"origin": "example"}
+			}
+			p.publish(t, inputs...)
+			var env []string
+			if tt.errorTopic {
+				env = []string{"ERROR_TOPIC=" + p.errors}
+			}
+			run := p.start(t, map[string]string{"big": `"before", "x" * .size, "after"`, "other": `"other"`}, env...)
+
+			results := p.read(t, p.output)
+			got := map[string]int{}
+			for range 10 {
+				got[string(next(t, results).Payload())]++
+			}
+			if want := map[string]int{`"before"`: 3, `"after"`: 3, `"other"`: 3, `"x"`: 1}; !maps.Equal(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+			dropped := 2
+			if tt.errorTopic {
+				dropped = 0
+				failures := p.read(t, p.errors)
+				originals := map[string]bool{string(inputs[0].Payload): true, string(inputs[1].Payload): true}
+				for range 2 {
+					m := next(t, failures)
+					original := originals[string(m.Payload())]
+					delete(originals, string(m.Payload()))
+					if !original || m.Properties()["origin"] != "example" ||
+						m.Properties()[parser.FilterProperty] != "big" || !strings.Contains(m.Properties()[parser.ReasonProperty], "larger than Pulsar accepts") {
+						t.Errorf("got %s with %v", m.Payload(), m.Properties())
+					}
+				}
+			}
+			p.expectBacklog(t, 0)
+			run.expectMetrics(t,
+				`pipeline_messages_acknowledged_total{subscription="example-subscription"} 3`,
+				`pipeline_messages_redelivered_total{subscription="example-subscription"} 0`,
+				`pipeline_parser_filter_failures_total{filter="big",reason="too_large"} 2`,
+				fmt.Sprintf(`pipeline_parser_failures_dropped_total %d`, dropped))
+			run.stop(t)
+		})
+	}
+}
+
+// The originals fit in Pulsar, but not with everything that is added to them.
+func TestIntegrationTooLargeErrorMessages(t *testing.T) {
+	t.Parallel()
+	p := newTestPulsar(t)
+	long := "refuses-" + strings.Repeat("x", 100)
+	original := func(kind string, size int) *pulsar.ProducerMessage {
+		start := `{"kind":"` + kind + `","text":"`
+		return &pulsar.ProducerMessage{
+			Payload: []byte(start + strings.Repeat("x", size-len(start)-2) + `"}`), Properties: map[string]string{"origin": "example"},
+		}
+	}
+	noReason, noRoom := original("no reason", sizeLimit-500), original("no room", sizeLimit-120)
+	p.publish(t, noReason, noRoom, payloads(`{"kind":"small"}`)[0])
+	run := p.start(t, map[string]string{long: `error("example" * 200)`, "kind": ".kind"}, "ERROR_TOPIC="+p.errors)
+
+	failures := p.read(t, p.errors)
+	first, second := next(t, failures), next(t, failures) // in any order
+	if len(first.Payload()) < len(second.Payload()) {
+		first, second = second, first
+	}
+	if m := first; string(m.Payload()) != string(noReason.Payload) || !maps.Equal(m.Properties(), map[string]string{"origin": "example", parser.FilterProperty: long}) {
+		t.Errorf("got %d bytes with %v", len(m.Payload()), m.Properties())
+	}
+	if m := second; string(m.Payload()) != `{"kind":"small"}` || m.Properties()[parser.ReasonProperty] == "" {
+		t.Errorf("got %d bytes with %v", len(m.Payload()), m.Properties())
+	}
+	results := p.read(t, p.output)
+	for range 3 {
+		next(t, results)
+	}
+	p.expectBacklog(t, 0)
+	run.expectMetrics(t,
+		`pipeline_messages_acknowledged_total{subscription="example-subscription"} 3`,
+		`pipeline_messages_redelivered_total{subscription="example-subscription"} 0`,
+		`pipeline_messages_written_total{topic="`+p.errors+`"} 2`,
+		`pipeline_parser_failures_dropped_total 1`)
+	if !strings.Contains(run.logs.String(), "was dropped, because it is too large for the error topic") {
+		t.Error("the dropped failure was not logged")
+	}
+	run.stop(t)
+}
+
 func numbers(from, to int) []*pulsar.ProducerMessage {
 	var texts []string
 	for i := from; i < to; i++ {
@@ -497,7 +604,8 @@ func TestIntegrationFailedResultIsDeliveredAgain(t *testing.T) {
 	finished := make(chan error, 1)
 	go func() {
 		finished <- parser.New(parser.Options{
-			Logger: logger, Registerer: registry, Filters: []*jq.Filter{filter}, FilterTimeout: time.Second, Workers: 2,
+			Logger: logger, Registerer: registry, Filters: []*jq.Filter{filter}, Workers: 2,
+			Limits: jq.Limits{Time: time.Second, Results: 10, Bytes: 1000},
 			Source: consumer, Results: producer,
 		}).Run()
 	}()

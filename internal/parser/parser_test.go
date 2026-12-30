@@ -26,16 +26,23 @@ var eventTime = time.UnixMilli(1_700_000_000_123)
 
 type fakeMessage struct {
 	pulsar.Message
-	payload string
+	payload    string
+	properties map[string]string // instead of the usual ones
 }
 
-func (m fakeMessage) Payload() []byte               { return []byte(m.payload) }
-func (m fakeMessage) Topic() string                 { return "persistent://example/tests/input" }
-func (m fakeMessage) ID() pulsar.MessageID          { return pulsar.NewMessageID(12, 34, -1, -1) }
-func (m fakeMessage) Key() string                   { return "key-" + content }
-func (m fakeMessage) OrderingKey() string           { return "ordering-key" }
-func (m fakeMessage) Properties() map[string]string { return map[string]string{"origin": content} }
-func (m fakeMessage) EventTime() time.Time          { return eventTime }
+func (m fakeMessage) Payload() []byte      { return []byte(m.payload) }
+func (m fakeMessage) Topic() string        { return "persistent://example/tests/input" }
+func (m fakeMessage) ID() pulsar.MessageID { return pulsar.NewMessageID(12, 34, -1, -1) }
+func (m fakeMessage) Key() string          { return "key-" + content }
+func (m fakeMessage) OrderingKey() string  { return "ordering-key" }
+func (m fakeMessage) EventTime() time.Time { return eventTime }
+
+func (m fakeMessage) Properties() map[string]string {
+	if m.properties != nil {
+		return m.properties
+	}
+	return map[string]string{"origin": content}
+}
 
 type logBuffer struct {
 	mu  sync.Mutex
@@ -62,7 +69,7 @@ func newTestParser(t *testing.T, errors *pulsarx.Producer, filters ...string) (*
 	logs := &logBuffer{}
 	options := Options{
 		Logger:     slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Registerer: prometheus.NewRegistry(), FilterTimeout: 100 * time.Millisecond, Results: resultTopic, Errors: errors,
+		Registerer: prometheus.NewRegistry(), Limits: jq.Limits{Time: 100 * time.Millisecond, Results: 10, Bytes: 5000}, Results: resultTopic, Errors: errors,
 	}
 	for i, source := range filters {
 		filter, err := jq.Compile(string(rune('a'+i)), source)
@@ -156,6 +163,66 @@ func TestFailuresGoToTheErrorTopic(t *testing.T) {
 	checkLogs(t, logs, 3)
 }
 
+func TestTooManyResultsAreAFailure(t *testing.T) {
+	t.Parallel()
+	p, logs := newTestParser(t, errorTopic, `repeat("x")`, `"good"`)
+	results, failed := split(p.parse(fakeMessage{payload: `{}`}))
+	if len(results) != 1 || results[0] != `"good"` {
+		t.Errorf("got results %q", results)
+	}
+	if len(failed) != 1 || !strings.Contains(failed[0].Properties[ReasonProperty], "more than 10 results") {
+		t.Errorf("got error messages %+v", failed)
+	}
+	expect(t, "limits of a", p.metrics.filters["a"].limits, 1)
+	expect(t, "errors of a", p.metrics.filters["a"].errors, 0)
+	checkLogs(t, logs, 1)
+}
+
+func TestTooLargeResultsAreOneFailureOfTheFilter(t *testing.T) {
+	t.Parallel()
+	for _, errors := range []*pulsarx.Producer{errorTopic, nil} {
+		p, logs := newTestParser(t, errors, `1, 2`, `3`)
+		outputs := p.parse(fakeMessage{payload: `{}`})
+		if len(outputs) != 3 {
+			t.Fatalf("got %d outputs", len(outputs))
+		}
+		_, failed := split(append(outputs[0].TooLarge(), outputs[1].TooLarge()...))
+		if errors == nil {
+			expect(t, "dropped", p.metrics.failuresDropped, 1)
+			if len(failed) != 0 {
+				t.Errorf("got %d error messages", len(failed))
+			}
+		} else if len(failed) != 1 || string(failed[0].Payload) != `{}` || failed[0].Properties[FilterProperty] != "a" ||
+			failed[0].Properties[ReasonProperty] != tooLargeReason {
+			t.Errorf("got error messages %+v", failed)
+		}
+		expect(t, "too large of a", p.metrics.filters["a"].tooLarge, 1)
+		expect(t, "too large of b", p.metrics.filters["b"].tooLarge, 0)
+		checkLogs(t, logs, 1)
+	}
+}
+
+func TestErrorMessagesThatAreTooLarge(t *testing.T) {
+	t.Parallel()
+	p, logs := newTestParser(t, errorTopic, `error("example")`)
+	first := p.parse(fakeMessage{payload: `{}`, properties: map[string]string{"origin": "example", ReasonProperty: "old"}})
+	second := first[0].TooLarge()
+	if len(second) != 1 || second[0].Producer != errorTopic || string(second[0].Message.Payload) != `{}` ||
+		!maps.Equal(second[0].Message.Properties, map[string]string{"origin": "example", FilterProperty: "a"}) {
+		t.Fatalf("got %+v", second)
+	}
+	expect(t, "dropped", p.metrics.failuresDropped, 0)
+	if third := second[0].TooLarge(); len(third) != 0 {
+		t.Errorf("got %+v", third)
+	}
+	expect(t, "dropped", p.metrics.failuresDropped, 1)
+	expect(t, "errors of a", p.metrics.filters["a"].errors, 1)
+	checkLogs(t, logs, 2)
+	if !strings.Contains(logs.String(), "too large for the error topic") {
+		t.Errorf("logged:\n%s", logs)
+	}
+}
+
 func TestInvalidJSON(t *testing.T) {
 	t.Parallel()
 	payload := `{"text":` + content
@@ -169,6 +236,30 @@ func TestInvalidJSON(t *testing.T) {
 	}
 	expect(t, "invalid", p.metrics.invalid, 1)
 	checkLogs(t, logs, 1)
+}
+
+// A message read from an error topic already has the properties of its earlier
+// failure.
+func TestPropertiesOfAnEarlierFailureAreReplaced(t *testing.T) {
+	t.Parallel()
+	p, _ := newTestParser(t, errorTopic, `error("new")`)
+	for _, tt := range []struct{ payload, filter, reason string }{
+		{`{}`, "a", "error: new"}, {`{`, "", "invalid JSON"},
+	} {
+		earlier := map[string]string{"origin": "example", ReasonProperty: "old", FilterProperty: "old"}
+		_, failed := split(p.parse(fakeMessage{payload: tt.payload, properties: earlier}))
+		if len(failed) != 1 {
+			t.Fatalf("%s: got %d error messages", tt.payload, len(failed))
+		}
+		got := failed[0].Properties
+		filter, found := got[FilterProperty]
+		if filter != tt.filter || found != (tt.filter != "") || !strings.Contains(got[ReasonProperty], tt.reason) || got["origin"] != "example" {
+			t.Errorf("%s: got properties %v", tt.payload, got)
+		}
+		if earlier[FilterProperty] != "old" {
+			t.Error("the properties of the input changed")
+		}
+	}
 }
 
 func TestFailuresAreDroppedWithoutAnErrorTopic(t *testing.T) {

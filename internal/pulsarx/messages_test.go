@@ -75,10 +75,14 @@ type sendCallback = func(pulsar.MessageID, *pulsar.ProducerMessage, error)
 // output is confirmed.
 type fakeProducer struct {
 	pending chan sendCallback
+	onSend  func(*pulsar.ProducerMessage)
 	onClose func()
 }
 
-func (f *fakeProducer) SendAsync(ctx context.Context, _ *pulsar.ProducerMessage, done sendCallback) {
+func (f *fakeProducer) SendAsync(ctx context.Context, message *pulsar.ProducerMessage, done sendCallback) {
+	if f.onSend != nil {
+		f.onSend(message)
+	}
 	select {
 	case f.pending <- done:
 	case <-ctx.Done():
@@ -131,7 +135,7 @@ func (f *fixture) receive(t *testing.T, name string) *Input {
 func (f *fixture) outputs(count int) []Output {
 	outputs := make([]Output, count)
 	for i := range outputs {
-		outputs[i] = Output{f.producer, &pulsar.ProducerMessage{}}
+		outputs[i] = Output{Producer: f.producer, Message: &pulsar.ProducerMessage{}}
 	}
 	return outputs
 }
@@ -209,6 +213,102 @@ func TestAnyFailedOutputMeansRedelivery(t *testing.T) {
 		f.expectHistory(t, "nack:a")
 		f.expectMetrics(t, 1, 2, 1, 0, 0, 1, 0)
 	}
+}
+
+// The two errors of the client: for the content alone, and for a batch or a
+// message together with its properties.
+var tooLargeErrors = []error{
+	pulsar.ErrMessageTooLarge,
+	errors.New("encryptedPayload exceeds MaxMessageSize, size: 11, MaxMessageSize: 10"),
+}
+
+func (f *fixture) eventually(t *testing.T, want string) {
+	t.Helper()
+	pulsartest.Eventually(t, 5*time.Second, want, func() bool { return f.rawConsumer.history() == want })
+}
+
+func TestTooLargeInABatchIsSentAlone(t *testing.T) {
+	t.Parallel()
+	for _, tooLarge := range tooLargeErrors {
+		f := newFixture()
+		sent := make(chan *pulsar.ProducerMessage, 2)
+		f.rawProducer.onSend = func(m *pulsar.ProducerMessage) { sent <- m }
+		message := &pulsar.ProducerMessage{Key: "example"}
+		if err := Write(t.Context(), []*Input{f.receive(t, "a")}, Output{Producer: f.producer, Message: message}); err != nil {
+			t.Fatal(err)
+		}
+		f.rawProducer.answer(tooLarge)
+		f.rawProducer.answer(nil)
+		f.eventually(t, "ack:a")
+		f.expectMetrics(t, 1, 1, 0, 0, 1, 0, 0)
+		if first, second := <-sent, <-sent; first != message || second.DeliverAt.IsZero() || second.Key != "example" || !message.DeliverAt.IsZero() {
+			t.Errorf("sent %+v and then %+v", first, second)
+		}
+	}
+}
+
+func TestTooLargeOutputIsReplaced(t *testing.T) {
+	t.Parallel()
+	for _, tooLarge := range tooLargeErrors {
+		for _, tt := range []struct {
+			replacements           int
+			answer                 error // to every replacement
+			want                   string
+			written, failed, drops float64
+		}{
+			{0, nil, "ack:a", 0, 1, 1},
+			{2, nil, "ack:a", 2, 1, 0},
+			{1, errors.New("refused"), "nack:a", 0, 2, 0},
+		} {
+			f := newFixture()
+			err := Write(t.Context(), []*Input{f.receive(t, "a")}, Output{
+				Producer: f.producer, Message: &pulsar.ProducerMessage{},
+				TooLarge: func() []Output { return f.outputs(tt.replacements) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.rawProducer.answer(tooLarge)
+			f.rawProducer.answer(tooLarge) // on its own
+			for range tt.replacements {
+				time.Sleep(10 * time.Millisecond)
+				f.expectHistory(t, "") // not before every replacement is confirmed
+				f.rawProducer.answer(tt.answer)
+			}
+			f.eventually(t, tt.want)
+			acknowledged := 1.0
+			if tt.answer != nil {
+				acknowledged = 0
+			}
+			pulsartest.Eventually(t, 5*time.Second, "the input to be finished", func() bool {
+				return testutil.ToFloat64(f.consumer.metrics.inProgress) == 0
+			})
+			f.expectMetrics(t, 1, tt.written, tt.failed, tt.drops, acknowledged, 1-acknowledged, 0)
+		}
+	}
+}
+
+func TestTooLargeWithoutAReplacementMeansRedelivery(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.write(t, []*Input{f.receive(t, "a")}, 1)
+	f.rawProducer.answer(pulsar.ErrMessageTooLarge)
+	f.rawProducer.answer(pulsar.ErrMessageTooLarge)
+	f.eventually(t, "nack:a")
+}
+
+func TestReplacingOneOutputDoesNotHideAnotherFailure(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	outputs := f.outputs(2)
+	outputs[1].TooLarge = func() []Output { return nil }
+	if err := Write(t.Context(), []*Input{f.receive(t, "a")}, outputs...); err != nil {
+		t.Fatal(err)
+	}
+	f.rawProducer.answer(errors.New("refused"))
+	f.rawProducer.answer(pulsar.ErrMessageTooLarge)
+	f.rawProducer.answer(pulsar.ErrMessageTooLarge)
+	f.eventually(t, "nack:a")
 }
 
 func TestSharedOutput(t *testing.T) {

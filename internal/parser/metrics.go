@@ -16,8 +16,8 @@ type metrics struct {
 }
 
 type filterMetrics struct {
-	results, noOutput, errors, timeouts prometheus.Counter
-	duration                            prometheus.Observer
+	results, noOutput, errors, timeouts, limits, tooLarge prometheus.Counter
+	duration                                              prometheus.Observer
 }
 
 // From 10 microseconds to about 10 seconds.
@@ -48,13 +48,13 @@ func newMetrics(registerer prometheus.Registerer, filters []*jq.Filter) *metrics
 	noOutput := counter("pipeline_parser_filter_no_output_total",
 		"Messages for which a filter produced nothing, because it was not interested in them.", "filter")
 	failures := counter("pipeline_parser_filter_failures_total",
-		"Messages on which a filter failed, by reason: error or timeout.", "filter", "reason")
+		"Messages on which a filter failed, by reason: error, timeout, limit or too_large.", "filter", "reason")
 	m := &metrics{
 		duration: duration,
 		invalid: counter("pipeline_parser_invalid_messages_total",
 			"Messages that are not valid JSON.").WithLabelValues(),
 		failuresDropped: counter("pipeline_parser_failures_dropped_total",
-			"Failures, of a filter or because of invalid JSON, not kept anywhere because there is no error topic.").WithLabelValues(),
+			"Failures, of a filter or because of invalid JSON, not kept anywhere, because there is no error topic or the message is too large for it.").WithLabelValues(),
 		filters: map[string]filterMetrics{},
 	}
 	for _, filter := range filters {
@@ -63,6 +63,8 @@ func newMetrics(registerer prometheus.Registerer, filters []*jq.Filter) *metrics
 			noOutput: noOutput.WithLabelValues(filter.Name),
 			errors:   failures.WithLabelValues(filter.Name, "error"),
 			timeouts: failures.WithLabelValues(filter.Name, "timeout"),
+			limits:   failures.WithLabelValues(filter.Name, "limit"),
+			tooLarge: failures.WithLabelValues(filter.Name, "too_large"),
 			duration: filterDuration.WithLabelValues(filter.Name),
 		}
 	}

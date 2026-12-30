@@ -135,7 +135,7 @@ func receive(t *testing.T, consumer *Consumer) *Input {
 }
 
 func text(producer *Producer, payload string) Output {
-	return Output{producer, &pulsar.ProducerMessage{Payload: []byte(payload)}}
+	return Output{Producer: producer, Message: &pulsar.ProducerMessage{Payload: []byte(payload)}}
 }
 
 func write(t *testing.T, input *Input, outputs ...Output) {
@@ -348,6 +348,46 @@ func TestIntegrationFailedOutputIsRedelivered(t *testing.T) {
 	}
 	write(t, second, text(good, "one"))
 	expectBacklog(t, inputTopic, 0)
+}
+
+// The client refuses a whole batch if it is too large. That includes "small", when
+// it is in one batch with "huge", and "large", because a batch repeats the
+// properties of its first message.
+func TestIntegrationTooLargeBatchLosesNothing(t *testing.T) {
+	t.Parallel()
+	input, output := names(t)
+	client := connect(t, broker.Settings(t, broker.Encrypted), testOptions(&pulsartest.LogBuffer{}))
+	consumer := subscribe(t, client, input)
+	results := subscribe(t, client, output)
+	publish(t, client, input, "1")
+	producer := produceTo(t, client, output)
+	withProperty := func(payload string, size int) Output {
+		out := text(producer, payload)
+		out.Message.Properties = map[string]string{"example": strings.Repeat("x", size)}
+		return out
+	}
+	huge := withProperty("huge", 6<<20)
+	var givenUp atomic.Int32
+	huge.TooLarge = func() []Output { givenUp.Add(1); return nil }
+	write(t, receive(t, consumer), text(producer, "small"), huge, withProperty("large", 3<<20))
+	got := map[string]bool{}
+	for range 2 {
+		in := receive(t, results)
+		got[string(in.Payload())] = true
+		if string(in.Payload()) == "large" && len(in.Properties()["example"]) != 3<<20 {
+			t.Error("the properties changed")
+		}
+		if err := in.Drop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !got["large"] || !got["small"] {
+		t.Errorf("got %v", got)
+	}
+	expectBacklog(t, input, 0)
+	if n := givenUp.Load(); n != 1 {
+		t.Errorf("gave up on the huge message %d times", n)
+	}
 }
 
 // The client closes the producer of a terminated topic for good. That must be

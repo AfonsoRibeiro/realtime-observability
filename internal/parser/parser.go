@@ -25,6 +25,8 @@ const (
 	FilterProperty = "parser-error-filter" // missing when the message is not valid JSON
 )
 
+const tooLargeReason = "a result is larger than Pulsar accepts"
+
 // maxReasonLength keeps the reason small: a filter can fail with a whole message
 // as its error, and Pulsar limits the size of the properties.
 const maxReasonLength = 1000
@@ -34,9 +36,9 @@ type Options struct {
 	Logger     *slog.Logger
 	Registerer prometheus.Registerer
 
-	Filters       []*jq.Filter
-	FilterTimeout time.Duration // for one filter on one message
-	Workers       int           // messages parsed at the same time
+	Filters []*jq.Filter
+	Limits  jq.Limits // for one filter on one message
+	Workers int       // messages parsed at the same time
 
 	Source  *pulsarx.Consumer
 	Results *pulsarx.Producer
@@ -118,24 +120,38 @@ func (p *Parser) parse(message pulsar.Message) []pulsarx.Output {
 	for _, filter := range p.options.Filters {
 		metrics := p.metrics.filters[filter.Name]
 		filterStart := time.Now()
-		results, err := filter.Run(value, p.options.FilterTimeout)
+		results, err := filter.Run(value, p.options.Limits)
 		metrics.duration.Observe(time.Since(filterStart).Seconds())
 		switch {
 		case err != nil:
-			if err.Timeout {
+			switch {
+			case err.Timeout:
 				metrics.timeouts.Inc()
-			} else {
+			case err.TooMuch:
+				metrics.limits.Inc()
+			default:
 				metrics.errors.Inc()
 			}
 			outputs = append(outputs, p.fail(message, filter.Name, err.Reason, err.Error())...)
 		case len(results) == 0:
 			metrics.noOutput.Inc()
 		}
+		// Pulsar decides what is too large, so this failure is known only when the
+		// results are written. It counts once, even with several such results.
+		var once sync.Once
+		tooLarge := func() (failure []pulsarx.Output) {
+			once.Do(func() {
+				metrics.tooLarge.Inc()
+				failure = p.fail(message, filter.Name, tooLargeReason, tooLargeReason)
+			})
+			return failure
+		}
 		for _, result := range results {
 			metrics.results.Inc()
 			outputs = append(outputs, pulsarx.Output{
 				Producer: p.options.Results,
 				Message:  copyOf(message, result, message.Properties()),
+				TooLarge: tooLarge,
 			})
 		}
 	}
@@ -149,10 +165,13 @@ func (p *Parser) fail(message pulsar.Message, filter, safeReason, fullReason str
 	if filter != "" {
 		attrs = append(attrs, "filter", filter)
 	}
-	if p.options.Errors == nil {
+	drop := func(why string) []pulsarx.Output {
 		p.metrics.failuresDropped.Inc()
-		p.failures.warn("a failed message was dropped, because there is no error topic", attrs...)
+		p.failures.warn("a failed message was dropped, because "+why, attrs...)
 		return nil
+	}
+	if p.options.Errors == nil {
+		return drop("there is no error topic")
 	}
 	p.failures.warn("a failed message goes to the error topic", attrs...)
 
@@ -168,9 +187,19 @@ func (p *Parser) fail(message pulsar.Message, filter, safeReason, fullReason str
 	if filter != "" {
 		properties[FilterProperty] = filter
 	}
+	withoutReason := maps.Clone(properties)
+	delete(withoutReason, ReasonProperty)
 	return []pulsarx.Output{{
 		Producer: p.options.Errors,
 		Message:  copyOf(message, message.Payload(), properties),
+		// The original can be almost as large as Pulsar accepts.
+		TooLarge: func() []pulsarx.Output {
+			return []pulsarx.Output{{
+				Producer: p.options.Errors,
+				Message:  copyOf(message, message.Payload(), withoutReason),
+				TooLarge: func() []pulsarx.Output { return drop("it is too large for the error topic") },
+			}}
+		},
 	}}
 }
 

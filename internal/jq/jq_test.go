@@ -1,6 +1,7 @@
 package jq
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,7 +10,8 @@ import (
 	"time"
 )
 
-const testLimit = 5 * time.Second
+// testLimits are never reached, unless a test wants it to.
+var testLimits = Limits{Time: 5 * time.Second, Results: 1000, Bytes: 1 << 20}
 
 func writeFilters(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
@@ -127,7 +129,7 @@ func TestFiltersCannotReadTheirSurroundings(t *testing.T) {
 	t.Chdir(dir)
 
 	for _, source := range []string{"env", "$ENV", "env.EXAMPLE_VARIABLE", "$ENV.EXAMPLE_VARIABLE"} {
-		results, err := compile(t, source).Run(nil, testLimit)
+		results, err := compile(t, source).Run(nil, testLimits)
 		if err != nil {
 			t.Errorf("%s: %v", source, err)
 		}
@@ -142,7 +144,7 @@ func TestFiltersCannotReadTheirSurroundings(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if results, err := filter.Run(nil, testLimit); err == nil {
+		if results, err := filter.Run(nil, testLimits); err == nil {
 			t.Errorf("%s: got %s", source, text(results))
 		}
 	}
@@ -170,7 +172,7 @@ func TestResults(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			results, err := compile(t, tt.filter).Run(decode(t, tt.input), testLimit)
+			results, err := compile(t, tt.filter).Run(decode(t, tt.input), testLimits)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -199,7 +201,7 @@ func TestFailures(t *testing.T) {
 		{`"x" | test("(" + "do-not-show-me")`, "jq error: "},
 		{`{(.a): 1} | .[.a | keys]`, "jq error: "},
 	} {
-		results, failure := compile(t, tt.filter).Run(input, testLimit)
+		results, failure := compile(t, tt.filter).Run(input, testLimits)
 		if failure == nil || results != nil {
 			t.Errorf("%s: got %q and error %v", tt.filter, results, failure)
 			continue
@@ -208,7 +210,7 @@ func TestFailures(t *testing.T) {
 			t.Errorf("%s: got %+v, want %q", tt.filter, failure, tt.reason)
 		}
 	}
-	if _, failure := compile(t, `error(.a)`).Run(input, testLimit); !strings.Contains(failure.Error(), content) {
+	if _, failure := compile(t, `error(.a)`).Run(input, testLimits); !strings.Contains(failure.Error(), content) {
 		t.Errorf("the full text was lost: %v", failure)
 	}
 }
@@ -226,7 +228,7 @@ func TestTimeLimit(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			t.Parallel()
 			start := time.Now()
-			results, err := compile(t, source).Run(nil, 50*time.Millisecond)
+			results, err := compile(t, source).Run(nil, Limits{Time: 50 * time.Millisecond, Results: math.MaxInt, Bytes: math.MaxInt})
 			if err == nil || !err.Timeout || results != nil {
 				t.Fatalf("got %d results and error %v", len(results), err)
 			}
@@ -237,6 +239,34 @@ func TestTimeLimit(t *testing.T) {
 				t.Errorf("stopped after %s", took)
 			}
 		})
+	}
+}
+
+func TestResultLimits(t *testing.T) {
+	t.Parallel()
+	limits := Limits{Time: testLimits.Time, Results: 3, Bytes: 10}
+	for _, tt := range []struct {
+		filter, want string // results or reason
+		fails        bool
+	}{
+		{`range(3)`, "0\n1\n2", false},
+		{`range(4)`, "more than 3 results", true},
+		{`repeat("x")`, "more than 3 results", true},
+		{`"12345678"`, `"12345678"`, false},
+		{`"123", "456"`, "\"123\"\n\"456\"", false},
+		{`"123", "4567"`, "larger than 10 bytes", true},
+		{`"123456789"`, "larger than 10 bytes", true},
+	} {
+		results, err := compile(t, tt.filter).Run(nil, limits)
+		if !tt.fails {
+			if err != nil || text(results) != tt.want {
+				t.Errorf("%s: got %s and error %v", tt.filter, text(results), err)
+			}
+			continue
+		}
+		if err == nil || !err.TooMuch || err.Timeout || results != nil || !strings.Contains(err.Reason, tt.want) {
+			t.Errorf("%s: got %q and error %+v", tt.filter, results, err)
+		}
 	}
 }
 
@@ -271,7 +301,7 @@ func TestFiltersDoNotAffectEachOther(t *testing.T) {
 		for range 4 {
 			wg.Go(func() {
 				for range 50 {
-					if _, err := filter.Run(input, testLimit); err != nil {
+					if _, err := filter.Run(input, testLimits); err != nil {
 						t.Errorf("%s: %v", source, err)
 					}
 				}
@@ -279,7 +309,7 @@ func TestFiltersDoNotAffectEachOther(t *testing.T) {
 		}
 	}
 	wg.Wait()
-	results, err := compile(t, ".").Run(input, testLimit)
+	results, err := compile(t, ".").Run(input, testLimits)
 	if err != nil {
 		t.Fatal(err)
 	}

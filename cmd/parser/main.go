@@ -39,6 +39,8 @@ type settings struct {
 	errorTopic    string
 	workers       *int
 	filterTimeout *time.Duration
+	maxResults    *int
+	maxResultsMB  *int
 }
 
 func register(set *config.Set) *settings {
@@ -67,6 +69,8 @@ func register(set *config.Set) *settings {
 		topic(&s.errorTopic))
 	s.workers = set.Int("workers", 4, 1, 1000, "messages parsed at the same time")
 	s.filterTimeout = set.Duration("filter-timeout", time.Second, "longest time one filter may run on one message")
+	s.maxResults = set.Int("max-results", 10_000, 1, 1_000_000, "most results one filter may produce for one message")
+	s.maxResultsMB = set.Int("max-results-mb", 50, 1, 1000, "largest size of all the results of one filter for one message, in MB")
 	s.telemetry = telemetry.Register(set)
 	return s
 }
@@ -85,6 +89,9 @@ func main() {
 }
 
 func run(s *settings, logger *slog.Logger) (err error) {
+	if err := checkNoLoop(s); err != nil {
+		return err
+	}
 	filters, err := jq.Load(*s.filtersDir)
 	if err != nil {
 		return err
@@ -147,7 +154,8 @@ func run(s *settings, logger *slog.Logger) (err error) {
 
 	p := parser.New(parser.Options{
 		Logger: logger, Registerer: registry,
-		Filters: filters, FilterTimeout: *s.filterTimeout, Workers: *s.workers,
+		Filters: filters, Workers: *s.workers,
+		Limits: jq.Limits{Time: *s.filterTimeout, Results: *s.maxResults, Bytes: *s.maxResultsMB << 20},
 		Source: consumer, Results: results, Errors: failed,
 	})
 	finished := make(chan error, 1)

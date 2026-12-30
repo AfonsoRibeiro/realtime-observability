@@ -60,7 +60,7 @@ Anything else, such as the short name `topic`, is refused with an error before a
 
 A received message cannot be acknowledged directly. It is given to one of these, exactly once:
 
-- `Write` sends one or more outputs, for one or more inputs. The inputs are acknowledged when Pulsar has confirmed every output, and delivered again if any output fails.
+- `Write` sends one or more outputs, for one or more inputs. The inputs are acknowledged when Pulsar has confirmed every output, and delivered again if any output fails. An output larger than Pulsar accepts would fail every time, so it can say with `TooLarge` what to write instead, or nothing.
 - `Drop` discards the input on purpose, and counts it. An input that produces no outputs is dropped.
 
 `Shutdown` stops receiving, waits for the messages in progress within a time limit, and closes the connections within a second time limit. The program must be allowed to run for the sum of both after it is told to stop. Messages that did not finish are delivered again.

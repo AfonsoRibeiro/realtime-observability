@@ -9,6 +9,15 @@
 
 Status: `draft`, `approved`, `implementing`, `validating`, `awaiting decision` or `done`.
 
+## Time per round
+
+Filled in by the planner. The limits are in `docs/development-workflow.md`.
+
+| Round | Role | Time limit | Time taken | Finished in time |
+|---|---|---|---|---|
+| 1 | implementer | 15 min |  |  |
+| 1 | validator | 10 min |  |  |
+
 ## Decisions
 
 The user decides by answering in the session or by filling in "User decision".
@@ -55,15 +64,6 @@ Each row must be something the validator can check. Only the validator fills in 
 | Unit |  |
 | Integration |  |
 
-## Time per round
-
-Filled in by the planner. The limits are in `docs/development-workflow.md`.
-
-| Round | Role | Time limit | Time taken | Finished in time |
-|---|---|---|---|---|
-| 1 | implementer | 15 min |  |  |
-| 1 | validator | 10 min |  |  |
-
 ## What was done
 
 Filled in by the implementer. Add rows for each round.
@@ -74,10 +74,12 @@ Filled in by the implementer. Add rows for each round.
 
 ### Test results
 
-| Round | Run by | Command | Result |
-|---|---|---|---|
-| 1 | implementer |  |  |
-| 1 | validator |  |  |
+The times are for the whole round of that agent, on its first row. The planner fills them in.
+
+| Round | Run by | Command | Result | Time taken | Finished in time |
+|---|---|---|---|---|---|
+| 1 | implementer |  |  |  |  |
+| 1 | validator |  |  |  |  |
 
 ## Validation
 
