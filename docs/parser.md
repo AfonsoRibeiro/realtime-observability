@@ -17,7 +17,7 @@ Each `*.jq` file in the filters folder is one filter. All of them run on every m
 |---|---|
 | Produces one or more results | Each one is written, with the key, properties and event time of the original message |
 | Produces nothing, with `empty` or `select` | It is not interested in the message. This is not an error. A message that no filter wants is dropped and counted. |
-| Calls `error`, makes a mistake such as `"a" - 1`, or runs for too long | It failed. None of its results are written, and it is not tried again. |
+| Calls `error`, makes a mistake such as `"a" - 1`, runs for too long or produces too much | It failed. None of its results are written, and it is not tried again. |
 
 One filter that selects messages and changes them, such as `requests.jq`:
 
@@ -49,6 +49,7 @@ if .service == null then error("service is missing") else empty end
 - A filter change needs a restart. An invalid filter, or a folder without filters, stops the program at start and names the file or folder.
 - The folder can be a mounted Kubernetes ConfigMap. Hidden files and other extensions are ignored.
 - The time limit is checked between the steps of a filter. One very large step finishes first.
+- A filter is stopped as soon as it produces more than `MAX_RESULTS` or `MAX_RESULTS_MB`, so an endless one such as `repeat(1)` cannot use up the memory. Data that a filter builds inside one result is not limited, except by the time limit. Several workers can each reach the limits at the same time.
 
 **Do not build patterns from message content**, as in `test(.pattern)` or `test("^" + .name)`. The jq library keeps every different pattern in memory, with no limit, so memory use grows over time. Use fixed patterns such as `test("^example")`, and `startswith`, `contains` or `==` to compare with message content.
 
@@ -95,6 +96,8 @@ Every setting can also be an environment variable. The connections, logs and por
 | `ERROR_TOPIC` | none | Topic for messages that failed, on the same connection as `DEST_TOPIC` |
 | `WORKERS` | `4` | Messages parsed at the same time |
 | `FILTER_TIMEOUT` | `1s` | Longest time one filter may run on one message |
+| `MAX_RESULTS` | `10000` | Most results one filter may produce for one message |
+| `MAX_RESULTS_MB` | `50` | Largest size of all the results of one filter for one message, in MB |
 
 Topics must be written in full, such as `persistent://tenant/namespace/topic`.
 
@@ -105,7 +108,7 @@ Topics must be written in full, such as `persistent://tenant/namespace/topic`.
 
 ## Metrics
 
-Served on `/metrics`. The labels are only names from the settings, filter names and the two reasons.
+Served on `/metrics`. The labels are only names from the settings, filter names and the reasons.
 
 | Metric | Labels | Meaning |
 |---|---|---|
@@ -121,7 +124,7 @@ Served on `/metrics`. The labels are only names from the settings, filter names 
 | `pipeline_parser_failures_dropped_total` | none | Failures dropped because there is no error topic. A message counts once for each filter that failed. |
 | `pipeline_parser_filter_results_total` | `filter` | Results of each filter |
 | `pipeline_parser_filter_no_output_total` | `filter` | Messages a filter was not interested in |
-| `pipeline_parser_filter_failures_total` | `filter`, `reason` | Messages a filter failed on. The reason is `error` or `timeout`. |
+| `pipeline_parser_filter_failures_total` | `filter`, `reason` | Messages a filter failed on. The reason is `error`, `timeout` or `limit`, for too many results or too much data. |
 | `pipeline_parser_filter_duration_seconds` | `filter` | Histogram of the time a filter ran on a message |
 
 The Go runtime, the process and the Pulsar client add their own metrics.

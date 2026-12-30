@@ -34,9 +34,9 @@ type Options struct {
 	Logger     *slog.Logger
 	Registerer prometheus.Registerer
 
-	Filters       []*jq.Filter
-	FilterTimeout time.Duration // for one filter on one message
-	Workers       int           // messages parsed at the same time
+	Filters []*jq.Filter
+	Limits  jq.Limits // for one filter on one message
+	Workers int       // messages parsed at the same time
 
 	Source  *pulsarx.Consumer
 	Results *pulsarx.Producer
@@ -118,13 +118,16 @@ func (p *Parser) parse(message pulsar.Message) []pulsarx.Output {
 	for _, filter := range p.options.Filters {
 		metrics := p.metrics.filters[filter.Name]
 		filterStart := time.Now()
-		results, err := filter.Run(value, p.options.FilterTimeout)
+		results, err := filter.Run(value, p.options.Limits)
 		metrics.duration.Observe(time.Since(filterStart).Seconds())
 		switch {
 		case err != nil:
-			if err.Timeout {
+			switch {
+			case err.Timeout:
 				metrics.timeouts.Inc()
-			} else {
+			case err.TooMuch:
+				metrics.limits.Inc()
+			default:
 				metrics.errors.Inc()
 			}
 			outputs = append(outputs, p.fail(message, filter.Name, err.Reason, err.Error())...)

@@ -113,6 +113,8 @@ type Error struct {
 	Reason string
 	// Timeout is true if the filter exceeded its time limit.
 	Timeout bool
+	// TooMuch is true if the filter exceeded the limits of its results.
+	TooMuch bool
 	cause   error
 }
 
@@ -125,22 +127,31 @@ func (e *Error) Error() string {
 	return e.cause.Error()
 }
 
+// Limits of one filter on one message. All of them are required.
+type Limits struct {
+	Time    time.Duration
+	Results int // number of results
+	Bytes   int // size of all the results together, as JSON
+}
+
 // Run runs the filter on a value from Decode and returns each result as JSON.
 // No results and no error means that the filter is not interested in the value.
 // If the filter fails, even after some results, Run returns only the error.
 //
 // The time limit covers all the results together, including their encoding. It is
 // checked between the steps of the filter, so one very large step, such as
-// sorting a huge array, finishes first.
-func (f *Filter) Run(input any, limit time.Duration) ([][]byte, *Error) {
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+// sorting a huge array, finishes first. The filter is also stopped at the first
+// result over the other limits, so an endless filter cannot use up the memory.
+func (f *Filter) Run(input any, limits Limits) ([][]byte, *Error) {
+	ctx, cancel := context.WithTimeout(context.Background(), limits.Time)
 	defer cancel()
 
 	var results [][]byte
+	size := 0
 	for iter := f.code.RunWithContext(ctx, input); ; {
 		value, ok := iter.Next()
 		if ctx.Err() != nil {
-			return nil, &Error{Reason: fmt.Sprintf("the filter ran for longer than %s", limit), Timeout: true}
+			return nil, &Error{Reason: fmt.Sprintf("the filter ran for longer than %s", limits.Time), Timeout: true}
 		}
 		if !ok {
 			return results, nil
@@ -152,10 +163,16 @@ func (f *Filter) Run(input any, limit time.Duration) ([][]byte, *Error) {
 			}
 			return nil, &Error{Reason: safeReason(err), cause: err}
 		}
+		if len(results) == limits.Results {
+			return nil, &Error{Reason: fmt.Sprintf("the filter produced more than %d results", limits.Results), TooMuch: true}
+		}
 		// Encoded before continuing, so nothing the filter does later matters.
 		result, err := gojq.Marshal(value)
 		if err != nil {
 			return nil, &Error{Reason: "a result could not be encoded as JSON", cause: err}
+		}
+		if size += len(result); size > limits.Bytes {
+			return nil, &Error{Reason: fmt.Sprintf("the results of the filter are larger than %d bytes together", limits.Bytes), TooMuch: true}
 		}
 		results = append(results, result)
 	}

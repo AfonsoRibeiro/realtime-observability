@@ -62,7 +62,7 @@ func newTestParser(t *testing.T, errors *pulsarx.Producer, filters ...string) (*
 	logs := &logBuffer{}
 	options := Options{
 		Logger:     slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Registerer: prometheus.NewRegistry(), FilterTimeout: 100 * time.Millisecond, Results: resultTopic, Errors: errors,
+		Registerer: prometheus.NewRegistry(), Limits: jq.Limits{Time: 100 * time.Millisecond, Results: 10, Bytes: 5000}, Results: resultTopic, Errors: errors,
 	}
 	for i, source := range filters {
 		filter, err := jq.Compile(string(rune('a'+i)), source)
@@ -154,6 +154,21 @@ func TestFailuresGoToTheErrorTopic(t *testing.T) {
 	expect(t, "errors of c", p.metrics.filters["c"].errors, 0)
 	expect(t, "dropped", p.metrics.failuresDropped, 0)
 	checkLogs(t, logs, 3)
+}
+
+func TestTooManyResultsAreAFailure(t *testing.T) {
+	t.Parallel()
+	p, logs := newTestParser(t, errorTopic, `repeat("x")`, `"good"`)
+	results, failed := split(p.parse(fakeMessage{payload: `{}`}))
+	if len(results) != 1 || results[0] != `"good"` {
+		t.Errorf("got results %q", results)
+	}
+	if len(failed) != 1 || !strings.Contains(failed[0].Properties[ReasonProperty], "more than 10 results") {
+		t.Errorf("got error messages %+v", failed)
+	}
+	expect(t, "limits of a", p.metrics.filters["a"].limits, 1)
+	expect(t, "errors of a", p.metrics.filters["a"].errors, 0)
+	checkLogs(t, logs, 1)
 }
 
 func TestInvalidJSON(t *testing.T) {

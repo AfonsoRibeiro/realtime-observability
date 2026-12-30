@@ -492,7 +492,8 @@ func TestIntegrationFailedResultIsDeliveredAgain(t *testing.T) {
 	finished := make(chan error, 1)
 	go func() {
 		finished <- parser.New(parser.Options{
-			Logger: logger, Registerer: registry, Filters: []*jq.Filter{filter}, FilterTimeout: time.Second, Workers: 2,
+			Logger: logger, Registerer: registry, Filters: []*jq.Filter{filter}, Workers: 2,
+			Limits: jq.Limits{Time: time.Second, Results: 10, Bytes: 1000},
 			Source: consumer, Results: producer,
 		}).Run()
 	}()
