@@ -11,14 +11,24 @@ Every change starts with a plan. One agent implements it, a different agent vali
 | Implementer | Implements the approved plan and records what was done | Go beyond the plan, validate its own work |
 | Validator | Reviews the changed code, runs all tests, records findings | Change code, approve its own proposals |
 
-The implementer and the validator run in separate sessions with separate contexts. The validator starts from the plan file and the diff only, never from the implementer's conversation.
+The implementer and the validator are separate agents with separate contexts, new for each round. They can be started from the planner's session. The validator starts from the plan file and the diff only, never from the implementer's conversation.
+
+### Time limits
+
+| Role | Limit per round |
+|---|---|
+| Implementer | 15 minutes |
+| Validator | 10 minutes |
+
+At the limit, the agent stops starting new work, leaves the branch and the plan file in a clean state, and reports what is finished and what is not. Unfinished work is never reported as done, and a round that was cut short does not count as validated. The user decides whether to continue in another round. The planner records how long each round took in the plan.
 
 ## Plan files
 
 - One file per plan: `plans/NNN-short-name.md`, copied from `docs/plan-template.md`.
 - It holds the plan, the expected outcome, what was done, the validation results and the decisions.
 - Use the template's tables for lists, results and decisions. Use plain text where a table does not help, such as the goal.
-- `plans/` is ignored by git. It exists only in this checkout, so every session must work here and not in a separate worktree or clone. Do not delete the folder: git cannot restore it.
+- Draw every diagram with Mermaid, here and in all documents.
+- `plans/` is ignored by git. It exists only in this checkout, so every agent must work here and not in a separate worktree or clone. Do not delete the folder: git cannot restore it.
 - Never commit a plan or force-add one.
 
 ## Steps
@@ -26,7 +36,7 @@ The implementer and the validator run in separate sessions with separate context
 1. **Plan** (`draft`). The planner fills in the goal, scope, steps, expected outcome and tests.
 2. **Approve** (`approved`). The user approves the plan, which is decision D1 in the plan file. No code changes before this.
 3. **Implement** (`implementing`). The implementer creates the branch `plan/NNN-short-name` from `main`, records the base commit, implements the plan, adds or updates tests, runs all tests, commits to that branch and fills in "What was done".
-4. **Validate** (`validating`). The validator, in a new session:
+4. **Validate** (`validating`). The validator, a new agent:
    - reviews only the code changed since the base commit (after the first round, since the last validated commit);
    - runs all the tests, not only those for the changed code;
    - checks each expected outcome itself, treating "What was done" as a claim and not as proof;
@@ -40,6 +50,8 @@ The implementer and the validator run in separate sessions with separate context
 ## Decisions
 
 - Only the user approves or rejects, by answering in the session or by filling in the "User decision" column. Agents record the user's answer and never infer it.
+- A plan, decision, merge or release is approved only when the user clearly says so about that item, with the word "approve" or "approved". "Yes", "okay", "right?", a question or silence is not approval. If it is unclear, it stays `pending` and the agent asks.
+- Every decision has an impact, filled in by whoever raises it: `High`, `Medium` or `Low`, as explained in the plan template.
 - Every open decision has its own row marked `pending`, so the user can see what is waiting.
 - Anyone who needs to deviate from the plan adds a decision and waits.
 - Rows are never deleted. Rejected proposals stay, with the reason, and are not raised again without new information.
@@ -58,7 +70,7 @@ Images are published on Docker Hub, so treat everything in them as public. Every
 
 1. **Record.** Copy `docs/release-template.md` to `plans/release-X.Y.Z.md`. Release only from `main`, with no uncommitted changes and all tests passing.
 2. **Build** the image locally, without pushing it, and record its image ID.
-3. **Validate.** The validator, in a new session, checks that exact image:
+3. **Validate.** The validator, a new agent, checks that exact image:
    - **No confidential content:** no keys, certificates, tokens, passwords, `.env` files, private configuration or business-specific content. Check the files in every layer, the environment variables, labels and build history. A secret deleted in a later layer is still public. Any finding, of any severity, blocks the release.
    - **Trivy:** scan with an up-to-date vulnerability database. Any `HIGH` or `CRITICAL` finding blocks the release, including those with no fix available.
 4. **Approve.** The user approves the push of each release, after seeing the results.

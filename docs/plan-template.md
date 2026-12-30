@@ -13,11 +13,13 @@ Status: `draft`, `approved`, `implementing`, `validating`, `awaiting decision` o
 
 The user decides by answering in the session or by filling in "User decision".
 
-| ID | Finding or question | Proposed change | User decision | Reason | Type | Raised by | Round | Done in commit |
-|---|---|---|---|---|---|---|---|---|
-| D1 | Is this plan approved? | Start the implementation | **pending** |  | approval | planner | 0 |  |
+| ID | Impact | Finding or question | Proposed change | User decision | Reason | Type | Raised by | Round | Done in commit |
+|---|---|---|---|---|---|---|---|---|---|
+| D1 | - | Is this plan approved? | Start the implementation | **pending** |  | approval | planner | 0 |  |
 
 User decision: `pending`, `approved` or `rejected`. Type: `approval`, `bug`, `improvement` or `deviation`.
+
+Impact: `High` means messages could be lost, secrets exposed or a program stopped in normal use. `Medium` means duplicates, or a problem that needs someone to step in, in certain situations. `Low` means no effect on messages, or only after a setup mistake. Whoever raises the decision fills it in.
 
 ## Plan
 
@@ -52,6 +54,15 @@ Each row must be something the validator can check. Only the validator fills in 
 |---|---|
 | Unit |  |
 | Integration |  |
+
+## Time per round
+
+Filled in by the planner. The limits are in `docs/development-workflow.md`.
+
+| Round | Role | Time limit | Time taken | Finished in time |
+|---|---|---|---|---|
+| 1 | implementer | 15 min |  |  |
+| 1 | validator | 10 min |  |  |
 
 ## What was done
 

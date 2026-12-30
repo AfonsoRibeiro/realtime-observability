@@ -9,10 +9,20 @@ One repository and one Go module, with four separate programs. Each has its own 
 | monitors | Computes metrics over time windows and emits alarms or reports |
 | indexer | Writes messages from Pulsar to Elasticsearch or ClickHouse in bulk |
 
-```text
-source topics -> aggregator -> parser -+-> monitors -> alarm topic
-                                       +-> indexer  -> Elasticsearch or ClickHouse -> Grafana
-all programs -> metrics -> Prometheus -> Grafana
+```mermaid
+flowchart LR
+    S[Source topics] --> A[Aggregator]
+    A --> P[Parser]
+    P --> M[Monitors]
+    P --> IE["Indexer<br/>(Elasticsearch)"]
+    P --> IC["Indexer<br/>(ClickHouse)"]
+    M --> AL[Alarm topic]
+    IE --> ES[(Elasticsearch)]
+    IC --> CH[(ClickHouse)]
+    ES --> G[Grafana]
+    CH --> G
+    A & P & M & IE & IC -. metrics .-> PR[Prometheus]
+    PR --> G
 ```
 
 Every step is optional: programs are connected only through Pulsar topics.
@@ -22,6 +32,18 @@ This is a fresh start. There are no existing deployments to migrate, and no comp
 ## Shared code
 
 Pulsar connections and certificates, configuration, jq loading, logging, metrics and profiling live in shared internal packages. Each program chooses its own subscription type and when to acknowledge. A message is acknowledged only after its result was written successfully, or when it is deliberately dropped.
+
+## Required in every component
+
+Every plan that adds a component includes these in its steps and expected outcomes.
+
+| Requirement | Details |
+|---|---|
+| Prometheus metrics | Served on `/metrics` through the shared telemetry package. At least: messages received, written, failed, dropped and in progress, plus processing time and the component's own measures. |
+| Metric quality | Consistent names, a description for each metric, and no labels with unlimited values such as message IDs or keys. |
+| Tests | A test checks that the metrics exist and change as expected. |
+| Local deployment | Prometheus runs in the local kind cluster and collects from every deployed component. |
+| Documentation | Each component's metrics are listed with their meaning, ready for the dashboards. |
 
 ## Indexer
 
