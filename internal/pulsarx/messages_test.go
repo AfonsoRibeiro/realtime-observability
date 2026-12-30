@@ -14,6 +14,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
+// testCloseTimeout is long enough never to be reached, unless a test wants it to.
+const testCloseTimeout = 10 * time.Second
+
 type fakeMessage struct {
 	pulsar.Message
 	name string
@@ -320,7 +323,7 @@ func TestShutdownWaitsForMessagesInProgress(t *testing.T) {
 	held := f.receive(t, "b")
 
 	result := make(chan error, 1)
-	go func() { result <- Shutdown(t.Context(), f.client) }()
+	go func() { result <- Shutdown(t.Context(), testCloseTimeout, f.client) }()
 	if _, err := f.consumer.Receive(t.Context()); !errors.Is(err, ErrStopped) {
 		t.Errorf("receiving during shutdown: %v", err)
 	}
@@ -345,7 +348,7 @@ func TestShutdownGivesUpInTime(t *testing.T) {
 	held := f.receive(t, "b")
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	err := Shutdown(ctx, f.client)
+	err := Shutdown(ctx, testCloseTimeout, f.client)
 	if err == nil || !strings.Contains(err.Error(), "2 messages did not finish") {
 		t.Errorf("got %v", err)
 	}
@@ -373,22 +376,33 @@ func TestShutdownReleasesABlockedWrite(t *testing.T) {
 	eventually(t, time.Second, "the write to start", input.used.Load)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if err := Shutdown(ctx, f.client); err == nil {
+	if err := Shutdown(ctx, testCloseTimeout, f.client); err == nil {
 		t.Error("expected an unfinished message")
 	}
 	<-returned
 }
 
+// Closing has its own limit, which is added to the one for the messages.
 func TestShutdownDoesNotHangWhenClosingBlocks(t *testing.T) {
-	saved := closeTimeout
-	closeTimeout = 50 * time.Millisecond
-	defer func() { closeTimeout = saved }()
+	t.Parallel()
 	f := newFixture()
 	release := make(chan struct{})
 	defer close(release)
 	f.rawProducer.onClose = func() { <-release }
-	if err := Shutdown(t.Context(), f.client); err == nil || !strings.Contains(err.Error(), "did not answer") {
-		t.Errorf("got %v", err)
+	f.receive(t, "a") // never finished
+	const messages, closing = 50 * time.Millisecond, 100 * time.Millisecond
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), messages)
+	defer cancel()
+	err := Shutdown(ctx, closing, f.client)
+	took := time.Since(start)
+	for _, want := range []string{"1 messages did not finish", "did not answer"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("got %v, want %q", err, want)
+		}
+	}
+	if took < messages+closing || took > messages+closing+time.Second {
+		t.Errorf("took %v, want about %v", took, messages+closing)
 	}
 }
 
@@ -437,7 +451,7 @@ func TestNothingIsLostUnderLoad(t *testing.T) {
 		})
 	}
 	eventually(t, 5*time.Second, "some messages", func() bool { return len(f.rawConsumer.queue) < total/2 })
-	if err := Shutdown(t.Context(), f.client); err != nil {
+	if err := Shutdown(t.Context(), testCloseTimeout, f.client); err != nil {
 		t.Error(err)
 	}
 	workers.Wait()

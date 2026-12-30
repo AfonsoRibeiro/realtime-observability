@@ -7,16 +7,20 @@ import (
 	"time"
 )
 
-// closeTimeout limits the closing itself, which waits for answers from Pulsar.
-var closeTimeout = 10 * time.Second
-
 // Shutdown stops all the given clients in the order that loses no messages. Give
 // it every client of the program in the same call.
 //
 // It stops receiving, waits for the inputs in progress until ctx ends, and then
 // closes everything. Inputs that did not finish in time stay unacknowledged, so
 // Pulsar delivers them again. In that case it returns an error saying how many.
-func Shutdown(ctx context.Context, clients ...*Client) error {
+//
+// Closing waits for answers from Pulsar, for at most closeTimeout. This time is
+// added to the time until ctx ends: a program that must stop within 30 seconds
+// can wait 20 seconds for its inputs and give closing 5. If closing takes longer,
+// Shutdown returns an error without waiting for it. No input is lost, but
+// acknowledgements that were not sent yet can be, and Pulsar then delivers those
+// inputs again.
+func Shutdown(ctx context.Context, closeTimeout time.Duration, clients ...*Client) error {
 	var consumers []*Consumer
 	var producers []*Producer
 	for _, c := range clients {

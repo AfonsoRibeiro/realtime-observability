@@ -256,7 +256,7 @@ func TestReady(t *testing.T) {
 	close(blocked)
 	set(nil, false)
 	eventually(t, 2*time.Second, "ready once it answers", func() bool { return client.Ready() == nil })
-	if err := Shutdown(t.Context(), client); err != nil {
+	if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
 		t.Error(err)
 	}
 	if !errors.Is(client.Ready(), ErrStopped) {

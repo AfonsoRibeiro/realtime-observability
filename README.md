@@ -45,7 +45,7 @@ A received message cannot be acknowledged directly. It is given to one of these,
 - `Write` sends one or more outputs, for one or more inputs. The inputs are acknowledged when Pulsar has confirmed every output, and delivered again if any output fails.
 - `Drop` discards the input on purpose, and counts it. An input that produces no outputs is dropped.
 
-`Shutdown` stops receiving, waits for the messages in progress within a time limit, and closes the connections. Messages that did not finish are delivered again.
+`Shutdown` stops receiving, waits for the messages in progress within a time limit, and closes the connections within a second time limit. The program must be allowed to run for the sum of both after it is told to stop. Messages that did not finish are delivered again.
 
 Delivery is at least once: a failure can produce duplicates, but does not lose messages.
 

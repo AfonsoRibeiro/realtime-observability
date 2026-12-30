@@ -401,7 +401,7 @@ func TestIntegrationShutdownLosesNothing(t *testing.T) {
 	eventually(t, 10*time.Second, "some messages", func() bool { return handled.Load() > total/4 })
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	if err := Shutdown(ctx, first); err == nil || !strings.Contains(err.Error(), "did not finish") {
+	if err := Shutdown(ctx, testCloseTimeout, first); err == nil || !strings.Contains(err.Error(), "did not finish") {
 		t.Errorf("got %v, want the unfinished messages reported", err)
 	}
 	<-stopped
@@ -433,7 +433,7 @@ func TestIntegrationShutdownLosesNothing(t *testing.T) {
 		output.Drop()
 	}
 	expectBacklog(t, inputTopic, 0)
-	if err := Shutdown(t.Context(), second); err != nil {
+	if err := Shutdown(t.Context(), testCloseTimeout, second); err != nil {
 		t.Error(err)
 	}
 }
