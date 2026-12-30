@@ -76,6 +76,9 @@ func (c *Client) Subscribe(options ConsumerOptions) (*Consumer, error) {
 		Type:                        options.Type,
 		SubscriptionInitialPosition: options.InitialPosition,
 		NackRedeliveryDelay:         options.RedeliveryDelay,
+		Interceptors: pulsar.ConsumerInterceptors{closeListener{func(cause error) {
+			c.closedForGood(fmt.Sprintf("consumer of subscription %q", options.Subscription), cause)
+		}}},
 	}
 	if len(options.Topics) == 1 {
 		rawOptions.Topic = options.Topics[0]
@@ -104,6 +107,20 @@ func (c *Client) Subscribe(options ConsumerOptions) (*Consumer, error) {
 	c.connected(options.Topics[0])
 	return consumer, nil
 }
+
+// closeListener is told by the client when it closes a consumer by itself. With
+// several topics this also happens when only one of them is closed.
+type closeListener struct{ onClosed func(error) }
+
+func (l closeListener) OnConsumerClose(_ pulsar.Consumer, cause error) {
+	if cause != nil { // nil when this program closed it
+		l.onClosed(cause)
+	}
+}
+
+func (closeListener) BeforeConsume(pulsar.ConsumerMessage)                   {}
+func (closeListener) OnAcknowledge(pulsar.Consumer, pulsar.MessageID)        {}
+func (closeListener) OnNegativeAcksSend(pulsar.Consumer, []pulsar.MessageID) {}
 
 func newConsumer(raw rawConsumer, logger *slog.Logger, metrics consumerMetrics) *Consumer {
 	c := &Consumer{raw: raw, logger: logger, metrics: metrics}

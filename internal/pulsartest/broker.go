@@ -1,6 +1,6 @@
 //go:build integration
 
-package pulsarx
+package pulsartest
 
 import (
 	"bytes"
@@ -23,48 +23,46 @@ import (
 	"github.com/AfonsoRibeiro/realtime-observability/internal/config"
 )
 
-// topicPrefix is the tenant and namespace that a new Pulsar already has.
-const topicPrefix = "persistent://public/default/"
+// TopicPrefix is the tenant and namespace that a new Pulsar already has.
+const TopicPrefix = "persistent://public/default/"
 
 // The version of Pulsar to test with. Change it with PULSAR_VERSION.
 const defaultPulsarVersion = "5.0.2"
 
-// testBroker is one real Pulsar, shared by all the integration tests. Each test
+// Broker is one real Pulsar, shared by all the integration tests. Each test
 // uses its own topics.
 //
 // Clients reach it through small proxies in this process. Their ports are known
 // before the container starts, which Pulsar needs because it tells clients
 // where to connect. They also let a test cut the connection.
-type testBroker struct {
+type Broker struct {
 	container testcontainers.Container
 	admin     string
-	ca        *authority
+	CA        *Authority
 
-	encrypted *proxy // TLS, client certificate required
-	cuttable  *proxy // the same, for the one test that cuts the connection
-	plain     *proxy // not encrypted
+	Encrypted *Proxy // TLS, client certificate required
+	Cuttable  *Proxy // the same, for the one test that cuts the connection
+	Plain     *Proxy // not encrypted
 }
 
-var broker *testBroker
-
-func TestMain(m *testing.M) {
-	os.Exit(func() int {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		var err error
-		broker, err = startBroker(ctx)
-		if broker != nil && broker.container != nil {
-			defer broker.container.Terminate(context.Background())
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "start Pulsar:", err)
-			return 1
-		}
-		return m.Run()
-	}())
+// Main starts Pulsar, runs the tests of a package and removes it. Use it in
+// TestMain, which must exit with the returned code.
+func Main(m *testing.M, broker **Broker) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	b, err := startBroker(ctx)
+	if b != nil && b.container != nil {
+		defer b.container.Terminate(context.Background())
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "start Pulsar:", err)
+		return 1
+	}
+	*broker = b
+	return m.Run()
 }
 
-func startBroker(ctx context.Context) (*testBroker, error) {
+func startBroker(ctx context.Context) (*Broker, error) {
 	// No helper container for the cleanup: this one is removed at the end, or
 	// ends and removes itself if the tests are killed.
 	os.Setenv("TESTCONTAINERS_RYUK_DISABLED", "true")
@@ -74,8 +72,8 @@ func startBroker(ctx context.Context) (*testBroker, error) {
 	if version == "" {
 		version = defaultPulsarVersion
 	}
-	b := &testBroker{ca: newAuthority("test CA"), encrypted: newProxy(), cuttable: newProxy(), plain: newProxy()}
-	server := b.ca.issue("server", "localhost") // valid for localhost but not for 127.0.0.1
+	b := &Broker{CA: NewAuthority("test CA"), Encrypted: newProxy(), Cuttable: newProxy(), Plain: newProxy()}
+	server := b.CA.Issue("server", "localhost") // valid for localhost but not for 127.0.0.1
 	file := func(name string, content []byte) testcontainers.ContainerFile {
 		return testcontainers.ContainerFile{
 			Reader: bytes.NewReader(content), ContainerFilePath: "/tmp/" + name, FileMode: 0o644,
@@ -89,7 +87,7 @@ func startBroker(ctx context.Context) (*testBroker, error) {
 			Image:        "apachepulsar/pulsar:" + version,
 			ExposedPorts: []string{"6651/tcp", "6661/tcp", "6660/tcp", "8080/tcp"},
 			Files: []testcontainers.ContainerFile{
-				file("server.crt", server.cert), file("server.key", server.key), file("ca.crt", b.ca.pem),
+				file("server.crt", server.Cert), file("server.key", server.Key), file("ca.crt", b.CA.PEM),
 			},
 			Env: map[string]string{
 				"PULSAR_MEM":                                         "-Xms512m -Xmx512m -XX:MaxDirectMemorySize=512m",
@@ -102,7 +100,7 @@ func startBroker(ctx context.Context) (*testBroker, error) {
 				"PULSAR_PREFIX_internalListenerName": "internal",
 				"PULSAR_PREFIX_advertisedListeners": fmt.Sprintf("internal:pulsar://127.0.0.1:6650,"+
 					"encrypted:pulsar+ssl://localhost:%s,cuttable:pulsar+ssl://localhost:%s,plain:pulsar://localhost:%s",
-					b.encrypted.port, b.cuttable.port, b.plain.port),
+					b.Encrypted.Port, b.Cuttable.Port, b.Plain.Port),
 			},
 			Cmd: []string{"sh", "-c", "bin/apply-config-from-env.py conf/standalone.conf && " +
 				"exec timeout " + lifetime + " bin/pulsar standalone --no-functions-worker --no-stream-storage"},
@@ -115,7 +113,7 @@ func startBroker(ctx context.Context) (*testBroker, error) {
 		return b, err
 	}
 	for port, use := range map[string]func(string){
-		"6651/tcp": b.encrypted.forwardTo, "6661/tcp": b.cuttable.forwardTo, "6660/tcp": b.plain.forwardTo,
+		"6651/tcp": b.Encrypted.forwardTo, "6661/tcp": b.Cuttable.forwardTo, "6660/tcp": b.Plain.forwardTo,
 		"8080/tcp": func(address string) { b.admin = "http://" + address + "/admin/v2/" },
 	} {
 		address, err := b.container.PortEndpoint(ctx, port, "")
@@ -127,20 +125,20 @@ func startBroker(ctx context.Context) (*testBroker, error) {
 	return b, nil
 }
 
-// settings returns a valid connection through one of the encrypted proxies.
-func (b *testBroker) settings(t *testing.T, through *proxy) config.Connection {
+// Settings returns a valid connection through one of the encrypted proxies.
+func (b *Broker) Settings(t *testing.T, through *Proxy) config.Connection {
 	t.Helper()
-	return tlsSettings(t, "pulsar+ssl://localhost:"+through.port, b.ca.issue("client"), b.ca)
+	return TLSSettings(t, "pulsar+ssl://localhost:"+through.Port, b.CA.Issue("client"), b.CA)
 }
 
 // topicURL returns the address of a topic in the admin API.
-func (b *testBroker) topicURL(topic string) string {
+func (b *Broker) topicURL(topic string) string {
 	return b.admin + strings.Replace(topic, "://", "/", 1)
 }
 
-// backlog returns how many messages of a subscription are not acknowledged,
+// Backlog returns how many messages of a subscription are not acknowledged,
 // according to Pulsar itself.
-func (b *testBroker) backlog(t *testing.T, topic, subscription string) int {
+func (b *Broker) Backlog(t *testing.T, topic, subscription string) int {
 	t.Helper()
 	response, err := http.Get(b.topicURL(topic) + "/stats?getPreciseBacklog=true")
 	if err != nil {
@@ -162,8 +160,8 @@ func (b *testBroker) backlog(t *testing.T, topic, subscription string) int {
 	return found.MsgBacklog
 }
 
-// terminate makes Pulsar refuse every new message to a topic.
-func (b *testBroker) terminate(t *testing.T, topic string) {
+// Terminate makes Pulsar refuse every new message to a topic.
+func (b *Broker) Terminate(t *testing.T, topic string) {
 	t.Helper()
 	response, err := http.Post(b.topicURL(topic)+"/terminate", "application/json", strings.NewReader(""))
 	if err != nil {
@@ -176,9 +174,9 @@ func (b *testBroker) terminate(t *testing.T, topic string) {
 	}
 }
 
-// proxy forwards TCP connections, and can be cut and restored.
-type proxy struct {
-	port string
+// Proxy forwards TCP connections, and can be cut and restored.
+type Proxy struct {
+	Port string
 
 	mu          sync.Mutex
 	target      string
@@ -186,10 +184,10 @@ type proxy struct {
 	connections map[net.Conn]struct{}
 }
 
-func newProxy() *proxy {
-	socket := must(net.Listen("tcp", "127.0.0.1:0"))
+func newProxy() *Proxy {
+	socket := Must(net.Listen("tcp", "127.0.0.1:0"))
 	_, port, _ := net.SplitHostPort(socket.Addr().String())
-	p := &proxy{port: port, connections: map[net.Conn]struct{}{}}
+	p := &Proxy{Port: port, connections: map[net.Conn]struct{}{}}
 	go func() {
 		for {
 			client, err := socket.Accept()
@@ -202,13 +200,14 @@ func newProxy() *proxy {
 	return p
 }
 
-func (p *proxy) forwardTo(address string) {
+func (p *Proxy) forwardTo(address string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.target = address
 }
 
-func (p *proxy) setCut(cut bool) {
+// SetCut cuts every connection and refuses new ones, until it is set to false.
+func (p *Proxy) SetCut(cut bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cut = cut
@@ -219,7 +218,7 @@ func (p *proxy) setCut(cut bool) {
 	}
 }
 
-func (p *proxy) track(conn net.Conn) bool {
+func (p *Proxy) track(conn net.Conn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cut {
@@ -229,7 +228,7 @@ func (p *proxy) track(conn net.Conn) bool {
 	return true
 }
 
-func (p *proxy) handle(client net.Conn) {
+func (p *Proxy) handle(client net.Conn) {
 	defer client.Close()
 	p.mu.Lock()
 	target := p.target

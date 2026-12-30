@@ -1,6 +1,7 @@
 package pulsarx
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -17,9 +18,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/AfonsoRibeiro/realtime-observability/internal/config"
+	"github.com/AfonsoRibeiro/realtime-observability/internal/pulsartest"
 )
 
-func testOptions(logs *logBuffer) Options {
+func testOptions(logs *pulsartest.LogBuffer) Options {
 	return Options{
 		Logger:           slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Metrics:          NewMetrics(prometheus.NewRegistry()),
@@ -29,10 +31,10 @@ func testOptions(logs *logBuffer) Options {
 
 func TestConnectionRules(t *testing.T) {
 	t.Parallel()
-	ca := newAuthority("ca")
-	valid := tlsSettings(t, "pulsar+ssl://localhost:6651", ca.issue("client"), ca)
+	ca := pulsartest.NewAuthority("ca")
+	valid := pulsartest.TLSSettings(t, "pulsar+ssl://localhost:6651", ca.Issue("client"), ca)
 	other := filepath.Join(t.TempDir(), "other.key")
-	writeFile(t, other, ca.issue("other").key)
+	pulsartest.WriteFile(t, other, ca.Issue("other").Key)
 
 	tests := []struct {
 		name        string
@@ -64,7 +66,7 @@ func TestConnectionRules(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			settings, logs := valid, &logBuffer{}
+			settings, logs := valid, &pulsartest.LogBuffer{}
 			tt.change(&settings)
 			client, err := Connect(settings, testOptions(logs))
 			if client != nil {
@@ -93,7 +95,7 @@ type tlsServer struct {
 	clients []string
 }
 
-func newTLSServer(t *testing.T, server identity, trusted *authority) *tlsServer {
+func newTLSServer(t *testing.T, server pulsartest.Identity, trusted *pulsartest.Authority) *tlsServer {
 	t.Helper()
 	socket, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -115,13 +117,13 @@ func newTLSServer(t *testing.T, server identity, trusted *authority) *tlsServer 
 	return s
 }
 
-func (s *tlsServer) use(server identity, trusted *authority) {
+func (s *tlsServer) use(server pulsartest.Identity, trusted *pulsartest.Authority) {
 	pool := x509.NewCertPool()
-	pool.AddCert(trusted.cert)
+	pool.AddCert(trusted.Cert)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.config = &tls.Config{
-		Certificates: []tls.Certificate{must(tls.X509KeyPair(server.cert, server.key))},
+		Certificates: []tls.Certificate{pulsartest.Must(tls.X509KeyPair(server.Cert, server.Key))},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    pool,
 	}
@@ -152,7 +154,7 @@ func (s *tlsServer) sawClient(name string) bool {
 }
 
 // tryToSubscribe keeps the client connecting in the background.
-func tryToSubscribe(t *testing.T, settings config.Connection, logs *logBuffer) {
+func tryToSubscribe(t *testing.T, settings config.Connection, logs *pulsartest.LogBuffer) {
 	t.Helper()
 	client, err := Connect(settings, testOptions(logs))
 	if err != nil {
@@ -171,26 +173,26 @@ func tryToSubscribe(t *testing.T, settings config.Connection, logs *logBuffer) {
 
 func TestRenewedCertificatesAreUsedByNewConnections(t *testing.T) {
 	t.Parallel()
-	oldCA, newCA := newAuthority("old CA"), newAuthority("new CA")
-	server := newTLSServer(t, oldCA.issue("server", "localhost"), oldCA)
-	settings := tlsSettings(t, "pulsar+ssl://localhost:"+server.port, oldCA.issue("old client"), oldCA)
-	tryToSubscribe(t, settings, &logBuffer{})
-	eventually(t, 4*time.Second, "the first certificate", func() bool { return server.sawClient("old client") })
+	oldCA, newCA := pulsartest.NewAuthority("old CA"), pulsartest.NewAuthority("new CA")
+	server := newTLSServer(t, oldCA.Issue("server", "localhost"), oldCA)
+	settings := pulsartest.TLSSettings(t, "pulsar+ssl://localhost:"+server.port, oldCA.Issue("old client"), oldCA)
+	tryToSubscribe(t, settings, &pulsartest.LogBuffer{})
+	pulsartest.Eventually(t, 4*time.Second, "the first certificate", func() bool { return server.sawClient("old client") })
 
 	// The client, the server and the CA are all renewed. The client is not restarted.
-	replaceFiles(t, settings, newCA.issue("new client"), newCA)
-	server.use(newCA.issue("server", "localhost"), newCA)
-	eventually(t, 4*time.Second, "the renewed certificate", func() bool { return server.sawClient("new client") })
+	pulsartest.ReplaceFiles(t, settings, newCA.Issue("new client"), newCA)
+	server.use(newCA.Issue("server", "localhost"), newCA)
+	pulsartest.Eventually(t, 4*time.Second, "the renewed certificate", func() bool { return server.sawClient("new client") })
 }
 
 func TestServerHostnameIsVerified(t *testing.T) {
 	t.Parallel()
-	ca := newAuthority("ca")
-	server := newTLSServer(t, ca.issue("server", "other.example"), ca)
-	settings := tlsSettings(t, "pulsar+ssl://localhost:"+server.port, ca.issue("client"), ca)
-	logs := &logBuffer{}
+	ca := pulsartest.NewAuthority("ca")
+	server := newTLSServer(t, ca.Issue("server", "other.example"), ca)
+	settings := pulsartest.TLSSettings(t, "pulsar+ssl://localhost:"+server.port, ca.Issue("client"), ca)
+	logs := &pulsartest.LogBuffer{}
 	tryToSubscribe(t, settings, logs)
-	eventually(t, 4*time.Second, "a hostname error", func() bool {
+	pulsartest.Eventually(t, 4*time.Second, "a hostname error", func() bool {
 		return strings.Contains(logs.String(), "certificate is valid for other.example, not localhost")
 	})
 	if server.sawClient("client") {
@@ -201,12 +203,12 @@ func TestServerHostnameIsVerified(t *testing.T) {
 // In a cluster each server is checked against its own name, not the first one.
 func TestEveryServerIsVerifiedByItsOwnName(t *testing.T) {
 	t.Parallel()
-	ca := newAuthority("ca")
-	server := newTLSServer(t, ca.issue("server", "localhost"), ca)
+	ca := pulsartest.NewAuthority("ca")
+	server := newTLSServer(t, ca.Issue("server", "localhost"), ca)
 	url := "pulsar+ssl://unused.invalid:6651,localhost:" + server.port
-	settings := tlsSettings(t, url, ca.issue("client"), ca)
-	tryToSubscribe(t, settings, &logBuffer{})
-	eventually(t, 4*time.Second, "a connection to the second server", func() bool { return server.sawClient("client") })
+	settings := pulsartest.TLSSettings(t, url, ca.Issue("client"), ca)
+	tryToSubscribe(t, settings, &pulsartest.LogBuffer{})
+	pulsartest.Eventually(t, 4*time.Second, "a connection to the second server", func() bool { return server.sawClient("client") })
 }
 
 // fakeClient creates fake consumers and producers, and records what was asked.
@@ -250,7 +252,7 @@ type (
 
 func newFakeClient() (*Client, *fakeClient) {
 	raw := &fakeClient{probe: func() error { return nil }}
-	options := testOptions(&logBuffer{})
+	options := testOptions(&pulsartest.LogBuffer{})
 	return newClient(raw, options.Logger, options), raw
 }
 
@@ -361,7 +363,7 @@ func TestReady(t *testing.T) {
 		}
 		return err
 	}}
-	options := testOptions(&logBuffer{})
+	options := testOptions(&pulsartest.LogBuffer{})
 	options.ProbeInterval = 20 * time.Millisecond
 	client := newClient(raw, options.Logger, options)
 
@@ -373,14 +375,14 @@ func TestReady(t *testing.T) {
 		t.Errorf("not ready after connecting: %v", err)
 	}
 	set(errors.New("connection refused"), false)
-	eventually(t, 2*time.Second, "not ready after a failure", func() bool { return client.Ready() != nil })
+	pulsartest.Eventually(t, 2*time.Second, "not ready after a failure", func() bool { return client.Ready() != nil })
 	set(nil, false)
-	eventually(t, 2*time.Second, "ready again", func() bool { return client.Ready() == nil })
+	pulsartest.Eventually(t, 2*time.Second, "ready again", func() bool { return client.Ready() == nil })
 	set(nil, true)
-	eventually(t, 2*time.Second, "not ready without an answer", func() bool { return client.Ready() != nil })
+	pulsartest.Eventually(t, 2*time.Second, "not ready without an answer", func() bool { return client.Ready() != nil })
 	close(blocked)
 	set(nil, false)
-	eventually(t, 2*time.Second, "ready once it answers", func() bool { return client.Ready() == nil })
+	pulsartest.Eventually(t, 2*time.Second, "ready once it answers", func() bool { return client.Ready() == nil })
 	if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
 		t.Error(err)
 	}
@@ -389,9 +391,83 @@ func TestReady(t *testing.T) {
 	}
 }
 
+// The client can close a consumer or producer for good, and says so in different
+// ways: when asked about an idle producer, as the result of an output, and by
+// calling the consumer's listener.
+func TestClosedForGood(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("TopicNotFound")
+	for name, closeIt := range map[string]func(*Client, *fakeClient, *Producer){
+		"idle producer": func(client *Client, raw *fakeClient, _ *Producer) {
+			go raw.producer.answer(pulsar.ErrProducerClosed)
+			client.checkProducers()
+		},
+		"output": func(_ *Client, raw *fakeClient, producer *Producer) {
+			go raw.producer.answer(errors.Join(pulsar.ErrTopicTerminated, errors.New("details")))
+			producer.send(context.Background(), &pulsar.ProducerMessage{}, func(error) {})
+		},
+		"consumer": func(_ *Client, raw *fakeClient, _ *Producer) {
+			raw.consumerOptions.Interceptors.OnConsumerClose(nil, cause)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			logs := &pulsartest.LogBuffer{}
+			options := testOptions(logs)
+			raw := &fakeClient{probe: func() error { return nil }}
+			// Not buffered, so an answer is always for the call that waits for it.
+			raw.producer.pending = make(chan sendCallback)
+			client := newClient(raw, options.Logger, options)
+			if _, err := client.Subscribe(ConsumerOptions{Topics: []string{exampleTopic}, Subscription: "example"}); err != nil {
+				t.Fatal(err)
+			}
+			producer, err := client.NewProducer(ProducerOptions{Topic: exampleTopic})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw.consumerOptions.Interceptors.OnConsumerClose(nil, nil) // closed by this program
+			if err := client.Ready(); err != nil {
+				t.Fatalf("not ready before: %v", err)
+			}
+			pulsartest.Eventually(t, 5*time.Second, "the client to be closed", func() bool {
+				closeIt(client, raw, producer)
+				select {
+				case <-client.Closed():
+					return true
+				default:
+					return false
+				}
+			})
+			if err := client.Ready(); err == nil || !strings.Contains(err.Error(), "for good") {
+				t.Errorf("Ready returned %v", err)
+			}
+			if got := strings.Count(logs.String(), "only a restart can recover"); got != 1 {
+				t.Errorf("logged %d times:\n%s", got, logs.String())
+			}
+		})
+	}
+}
+
+func TestShutdownIsNotClosedForGood(t *testing.T) {
+	t.Parallel()
+	client, raw := newFakeClient()
+	if _, err := client.Subscribe(ConsumerOptions{Topics: []string{exampleTopic}, Subscription: "example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
+		t.Fatal(err)
+	}
+	raw.consumerOptions.Interceptors.OnConsumerClose(nil, errors.New("late"))
+	select {
+	case <-client.Closed():
+		t.Error("shutting down was reported as a problem")
+	default:
+	}
+}
+
 func TestDebugLogsOfTheClientAreHidden(t *testing.T) {
 	t.Parallel()
-	logs := &logBuffer{}
+	logs := &pulsartest.LogBuffer{}
 	logger := slog.New(atLeastInfo{testOptions(logs).Logger.Handler()}).With("a", 1).WithGroup("b")
 	logger.Debug("whole message")
 	logger.Info("useful")

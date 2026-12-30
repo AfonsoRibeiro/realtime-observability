@@ -64,6 +64,8 @@ type Client struct {
 	producers []*Producer
 	lastOK    time.Time
 	probeErr  error
+	closedErr error         // why a consumer or producer was closed for good
+	closed    chan struct{} // closed together with setting closedErr
 }
 
 // Connect checks the settings and prepares a connection. It does not wait for
@@ -85,7 +87,10 @@ func Connect(settings config.Connection, options Options) (*Client, error) {
 }
 
 func newClient(raw pulsar.Client, logger *slog.Logger, options Options) *Client {
-	c := &Client{raw: raw, logger: logger, metrics: options.Metrics, probeInterval: options.ProbeInterval}
+	c := &Client{
+		raw: raw, logger: logger, metrics: options.Metrics, probeInterval: options.ProbeInterval,
+		closed: make(chan struct{}),
+	}
 	if c.probeInterval <= 0 {
 		c.probeInterval = defaultProbeInterval
 	}
@@ -184,6 +189,8 @@ func (c *Client) Ready() error {
 	switch {
 	case c.stopped:
 		return ErrStopped
+	case c.closedErr != nil:
+		return c.closedErr
 	case c.probeErr != nil:
 		return fmt.Errorf("Pulsar is not reachable: %w", c.probeErr)
 	case c.lastOK.IsZero():
@@ -192,6 +199,34 @@ func (c *Client) Ready() error {
 		return errors.New("Pulsar is not answering")
 	}
 	return nil
+}
+
+// Closed returns a channel that is closed when Pulsar's client has closed a
+// consumer or producer for good, for example because its topic was terminated or
+// deleted. Only a new connection can recover from that, so the program should
+// stop. Ready then returns the reason. Shutdown does not count.
+func (c *Client) Closed() <-chan struct{} { return c.closed }
+
+// closedForGood records that Pulsar's client closed a consumer or producer.
+func (c *Client) closedForGood(what string, cause error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped || c.closedErr != nil {
+		return
+	}
+	c.closedErr = fmt.Errorf("the Pulsar client closed the %s for good: %w", what, cause)
+	close(c.closed)
+	c.logger.Error("the Pulsar client closed the "+what+" for good, only a restart can recover", "error", cause)
+}
+
+// checkProducers looks for producers that Pulsar's client has closed.
+func (c *Client) checkProducers() {
+	c.mu.Lock()
+	producers := c.producers[:len(c.producers):len(c.producers)]
+	c.mu.Unlock()
+	for _, p := range producers {
+		p.check()
+	}
 }
 
 // connected is called when a consumer or producer was created, which proves
@@ -208,6 +243,7 @@ func (c *Client) connected(topic string) {
 				case <-c.ctx.Done():
 					return
 				case <-ticker.C:
+					c.checkProducers()
 					_, err := c.raw.TopicPartitions(topic)
 					c.recordProbe(err)
 				}
