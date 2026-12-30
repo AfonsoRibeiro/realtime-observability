@@ -78,7 +78,7 @@ func newTestPulsar(t *testing.T) *testPulsar {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	base := pulsartest.TopicPrefix + "parser-" + strings.ToLower(t.Name())
+	base := pulsartest.TopicPrefix + "parser-" + strings.ReplaceAll(strings.ToLower(t.Name()), "/", "-")
 	return &testPulsar{client, base + "-input", base + "-output", base + "-errors"}
 }
 
@@ -390,6 +390,68 @@ func TestIntegrationFailuresWithoutErrorTopic(t *testing.T) {
 	}
 	if dropped != 2 {
 		t.Errorf("logged %d dropped failures, want 2", dropped)
+	}
+}
+
+const sizeLimit = 5 << 20 // of the broker in the tests, for a message with its properties
+
+// expectMetrics waits, because an input is acknowledged before it is counted.
+func (run *process) expectMetrics(t *testing.T, lines ...string) {
+	t.Helper()
+	for _, line := range lines {
+		pulsartest.Eventually(t, 5*time.Second, line, func() bool { return strings.Contains(run.metrics(t), "\n"+line+"\n") })
+	}
+}
+
+func TestIntegrationTooLargeResults(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		errorTopic bool
+	}{{"with an error topic", true}, {"without", false}} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := newTestPulsar(t)
+			// The second result is only too large together with its properties.
+			inputs := payloads(`{"size":6000000}`, `{"size":`+strconv.Itoa(sizeLimit-12)+`}`, `{"size":1}`)
+			for _, input := range inputs {
+				input.Properties = map[string]string{"origin": "example"}
+			}
+			p.publish(t, inputs...)
+			var env []string
+			if tt.errorTopic {
+				env = []string{"ERROR_TOPIC=" + p.errors}
+			}
+			run := p.start(t, map[string]string{"big": `"before", "x" * .size, "after"`, "other": `"other"`}, env...)
+
+			results := p.read(t, p.output)
+			got := map[string]int{}
+			for range 10 {
+				got[string(next(t, results).Payload())]++
+			}
+			if want := map[string]int{`"before"`: 3, `"after"`: 3, `"other"`: 3, `"x"`: 1}; !maps.Equal(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+			dropped := 2
+			if tt.errorTopic {
+				dropped = 0
+				failures := p.read(t, p.errors)
+				for _, original := range inputs[:2] {
+					m := next(t, failures)
+					if string(m.Payload()) != string(original.Payload) || m.Properties()["origin"] != "example" ||
+						m.Properties()[parser.FilterProperty] != "big" || !strings.Contains(m.Properties()[parser.ReasonProperty], "larger than Pulsar accepts") {
+						t.Errorf("got %s with %v", m.Payload(), m.Properties())
+					}
+				}
+			}
+			p.expectBacklog(t, 0)
+			run.expectMetrics(t,
+				`pipeline_messages_acknowledged_total{subscription="example-subscription"} 3`,
+				`pipeline_messages_redelivered_total{subscription="example-subscription"} 0`,
+				`pipeline_parser_filter_failures_total{filter="big",reason="too_large"} 2`,
+				fmt.Sprintf(`pipeline_parser_failures_dropped_total %d`, dropped))
+			run.stop(t)
+		})
 	}
 }
 

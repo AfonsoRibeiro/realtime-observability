@@ -178,6 +178,30 @@ func TestTooManyResultsAreAFailure(t *testing.T) {
 	checkLogs(t, logs, 1)
 }
 
+func TestTooLargeResultsAreOneFailureOfTheFilter(t *testing.T) {
+	t.Parallel()
+	for _, errors := range []*pulsarx.Producer{errorTopic, nil} {
+		p, logs := newTestParser(t, errors, `1, 2`, `3`)
+		outputs := p.parse(fakeMessage{payload: `{}`})
+		if len(outputs) != 3 {
+			t.Fatalf("got %d outputs", len(outputs))
+		}
+		_, failed := split(append(outputs[0].TooLarge(), outputs[1].TooLarge()...))
+		if errors == nil {
+			expect(t, "dropped", p.metrics.failuresDropped, 1)
+			if len(failed) != 0 {
+				t.Errorf("got %d error messages", len(failed))
+			}
+		} else if len(failed) != 1 || string(failed[0].Payload) != `{}` || failed[0].Properties[FilterProperty] != "a" ||
+			failed[0].Properties[ReasonProperty] != tooLargeReason {
+			t.Errorf("got error messages %+v", failed)
+		}
+		expect(t, "too large of a", p.metrics.filters["a"].tooLarge, 1)
+		expect(t, "too large of b", p.metrics.filters["b"].tooLarge, 0)
+		checkLogs(t, logs, 1)
+	}
+}
+
 func TestInvalidJSON(t *testing.T) {
 	t.Parallel()
 	payload := `{"text":` + content

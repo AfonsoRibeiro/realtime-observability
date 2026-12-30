@@ -25,6 +25,8 @@ const (
 	FilterProperty = "parser-error-filter" // missing when the message is not valid JSON
 )
 
+const tooLargeReason = "a result is larger than Pulsar accepts"
+
 // maxReasonLength keeps the reason small: a filter can fail with a whole message
 // as its error, and Pulsar limits the size of the properties.
 const maxReasonLength = 1000
@@ -134,11 +136,22 @@ func (p *Parser) parse(message pulsar.Message) []pulsarx.Output {
 		case len(results) == 0:
 			metrics.noOutput.Inc()
 		}
+		// Pulsar decides what is too large, so this failure is known only when the
+		// results are written. It counts once, even with several such results.
+		var once sync.Once
+		tooLarge := func() (failure []pulsarx.Output) {
+			once.Do(func() {
+				metrics.tooLarge.Inc()
+				failure = p.fail(message, filter.Name, tooLargeReason, tooLargeReason)
+			})
+			return failure
+		}
 		for _, result := range results {
 			metrics.results.Inc()
 			outputs = append(outputs, pulsarx.Output{
 				Producer: p.options.Results,
 				Message:  copyOf(message, result, message.Properties()),
+				TooLarge: tooLarge,
 			})
 		}
 	}

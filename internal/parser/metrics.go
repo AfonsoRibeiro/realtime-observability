@@ -16,8 +16,8 @@ type metrics struct {
 }
 
 type filterMetrics struct {
-	results, noOutput, errors, timeouts, limits prometheus.Counter
-	duration                                    prometheus.Observer
+	results, noOutput, errors, timeouts, limits, tooLarge prometheus.Counter
+	duration                                              prometheus.Observer
 }
 
 // From 10 microseconds to about 10 seconds.
@@ -48,7 +48,7 @@ func newMetrics(registerer prometheus.Registerer, filters []*jq.Filter) *metrics
 	noOutput := counter("pipeline_parser_filter_no_output_total",
 		"Messages for which a filter produced nothing, because it was not interested in them.", "filter")
 	failures := counter("pipeline_parser_filter_failures_total",
-		"Messages on which a filter failed, by reason: error, timeout or limit.", "filter", "reason")
+		"Messages on which a filter failed, by reason: error, timeout, limit or too_large.", "filter", "reason")
 	m := &metrics{
 		duration: duration,
 		invalid: counter("pipeline_parser_invalid_messages_total",
@@ -64,6 +64,7 @@ func newMetrics(registerer prometheus.Registerer, filters []*jq.Filter) *metrics
 			errors:   failures.WithLabelValues(filter.Name, "error"),
 			timeouts: failures.WithLabelValues(filter.Name, "timeout"),
 			limits:   failures.WithLabelValues(filter.Name, "limit"),
+			tooLarge: failures.WithLabelValues(filter.Name, "too_large"),
 			duration: filterDuration.WithLabelValues(filter.Name),
 		}
 	}

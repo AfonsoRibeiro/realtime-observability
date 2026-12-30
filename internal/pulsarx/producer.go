@@ -101,10 +101,23 @@ func newProducer(raw rawProducer, logger *slog.Logger, metrics producerMetrics, 
 
 // send calls done exactly once: with the result, or with an error when there is
 // none before the deadline.
+//
+// A message that is too large in a batch is sent again on its own. The client
+// refuses the whole batch, including messages that are not too large, and a batch
+// repeats the properties of its first message.
 func (p *Producer) send(ctx context.Context, message *pulsar.ProducerMessage, done func(error)) {
 	var once atomic.Bool
 	report := func(err error) {
 		if once.CompareAndSwap(false, true) {
+			if tooLarge(err) && message.DeliverAt.IsZero() {
+				// The client never batches a message with a delivery time, and one
+				// in the past has no other effect. Not here, because this can be
+				// the goroutine of the client that empties the queue.
+				alone := *message
+				alone.DeliverAt = time.UnixMilli(1)
+				go p.send(context.Background(), &alone, done)
+				return
+			}
 			if err != nil {
 				p.metrics.failed.Inc()
 				if closedByClient(err) {
@@ -149,6 +162,15 @@ func (p *Producer) send(ctx context.Context, message *pulsar.ProducerMessage, do
 	})
 }
 
+// tooLarge tells whether the client refused a message because of its size. The
+// limit is the one of the broker, and includes the properties. The client has a
+// public error only for the content alone: the other one can only be recognised
+// by its text.
+func tooLarge(err error) bool {
+	return errors.Is(err, pulsar.ErrMessageTooLarge) ||
+		err != nil && strings.Contains(err.Error(), "exceeds MaxMessageSize")
+}
+
 // closedByClient tells whether a producer that returned this error is closed for
 // good. The client then never connects it again.
 func closedByClient(err error) bool {
@@ -186,11 +208,18 @@ func (p *Producer) close() {
 type Output struct {
 	Producer *Producer
 	Message  *pulsar.ProducerMessage
+	// TooLarge is called if the message is larger than Pulsar accepts, which
+	// would happen again on every try. The outputs it returns are written instead,
+	// and none means giving up on this one. It runs in another goroutine, after
+	// Write may have returned. Without it, the output fails like any other.
+	TooLarge func() []Output
 }
 
 // Write sends every output and, once Pulsar has confirmed all of them,
 // acknowledges every input. If any output fails, all the inputs are delivered
-// again. One input can have many outputs, and many inputs can share them.
+// again. One input can have many outputs, and many inputs can share them. An
+// output that is too large can be replaced: see Output. If nothing was written in
+// the end, the inputs also count as dropped.
 //
 // A failed output can bring back more inputs than its own:
 //   - With an exclusive or failover subscription, every input that is not
@@ -228,21 +257,45 @@ func Write(ctx context.Context, inputs []*Input, outputs ...Output) error {
 	// The caller may reuse its slice before the outputs are confirmed.
 	inputs = append([]*Input(nil), inputs...)
 	var remaining atomic.Int64
-	var failed atomic.Bool
+	var failed, written atomic.Bool
 	remaining.Store(int64(len(outputs)))
-	for _, out := range outputs {
+	finishOne := func() {
+		if remaining.Add(-1) > 0 {
+			return
+		}
+		for _, in := range inputs {
+			if !failed.Load() && !written.Load() {
+				in.consumer.metrics.dropped.Inc()
+			}
+			in.consumer.finish(in, !failed.Load())
+		}
+	}
+	var write func(context.Context, Output)
+	write = func(ctx context.Context, out Output) {
 		out.Producer.send(ctx, out.Message, func(err error) {
-			if err != nil && !failed.Swap(true) {
+			switch {
+			case err == nil:
+				written.Store(true)
+			case tooLarge(err) && out.TooLarge != nil:
+				go func() {
+					// Counted before this one is finished, so the inputs wait for them.
+					replacements := out.TooLarge()
+					remaining.Add(int64(len(replacements)))
+					for _, replacement := range replacements {
+						write(context.Background(), replacement)
+					}
+					finishOne()
+				}()
+				return
+			case !failed.Swap(true):
 				out.Producer.logger.Warn("could not write an output, its inputs will be delivered again",
 					"inputs", len(inputs), "error", err)
 			}
-			if remaining.Add(-1) > 0 {
-				return
-			}
-			for _, in := range inputs {
-				in.consumer.finish(in, !failed.Load())
-			}
+			finishOne()
 		})
+	}
+	for _, out := range outputs {
+		write(ctx, out)
 	}
 	return nil
 }
