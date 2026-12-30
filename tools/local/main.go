@@ -128,7 +128,7 @@ func (l local) up() error {
 	}
 	var topics, running []string
 	for _, program := range programs {
-		if err := os.CopyFS(filepath.Join(folder, program, "certificates"), os.DirFS(client)); err != nil {
+		if err := copySecret(client, filepath.Join(folder, program, "certificates")); err != nil {
 			return err
 		}
 		content, err := os.ReadFile(filepath.Join(folder, program, "topics.txt"))
@@ -187,6 +187,10 @@ func (l local) down() error {
 // returns the folder of one part of the local overlay. Nothing confidential or
 // generated is therefore ever next to files that are in git.
 func (l local) copyFiles(part string) (string, error) {
+	// Private from the start, because certificates are added to the copy.
+	if err := writeSecret(filepath.Join(l.root, stateDir), nil); err != nil {
+		return "", err
+	}
 	target := filepath.Join(l.root, stateDir, "deploy")
 	if err := os.RemoveAll(target); err != nil {
 		return "", err

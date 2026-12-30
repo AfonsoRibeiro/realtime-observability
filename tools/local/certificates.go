@@ -72,9 +72,13 @@ func encode(kind string, content []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: content})
 }
 
-// writeSecret writes files that only this user can read.
+// writeSecret writes files that only this user can read, in a folder that only
+// this user can open. It also closes a folder that was open.
 func writeSecret(dir string, files map[string][]byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
 	for name, content := range files {
@@ -83,6 +87,21 @@ func writeSecret(dir string, files map[string][]byte) error {
 		}
 	}
 	return nil
+}
+
+// copySecret copies the files of a folder that writeSecret wrote.
+func copySecret(from, to string) error {
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		return err
+	}
+	files := map[string][]byte{}
+	for _, entry := range entries {
+		if files[entry.Name()], err = os.ReadFile(filepath.Join(from, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return writeSecret(to, files)
 }
 
 func template(name string) (*x509.Certificate, error) {
