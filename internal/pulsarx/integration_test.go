@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,10 +35,15 @@ func connect(t *testing.T, settings config.Connection, options Options) *Client 
 	return client
 }
 
-func subscribe(t *testing.T, client *Client, topic string) *Consumer {
+func subscribe(t *testing.T, client *Client, topics ...string) *Consumer {
+	t.Helper()
+	return subscribeAs(t, client, pulsar.Shared, topics...)
+}
+
+func subscribeAs(t *testing.T, client *Client, kind pulsar.SubscriptionType, topics ...string) *Consumer {
 	t.Helper()
 	consumer, err := client.Subscribe(ConsumerOptions{
-		Topics: []string{topic}, Subscription: testSubscription, Type: pulsar.Shared,
+		Topics: topics, Subscription: testSubscription, Type: kind,
 		InitialPosition: pulsar.SubscriptionPositionEarliest, RedeliveryDelay: 500 * time.Millisecond,
 	})
 	if err != nil {
@@ -67,6 +73,45 @@ func publish(t *testing.T, client *Client, topic string, payloads ...string) {
 		if err := <-results; err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// publishEntries puts input messages in a topic either as one batch, which Pulsar
+// stores as a single entry, or each on its own.
+func publishEntries(t *testing.T, client *Client, topic string, oneBatch bool, payloads ...string) {
+	t.Helper()
+	producer, err := client.raw.CreateProducer(pulsar.ProducerOptions{
+		Topic: topic, DisableBatching: !oneBatch, BatchingMaxPublishDelay: time.Minute, // sent by the flush below
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer producer.Close()
+	var mu sync.Mutex
+	entries := map[string]bool{}
+	for _, payload := range payloads {
+		producer.SendAsync(t.Context(), &pulsar.ProducerMessage{Payload: []byte(payload)},
+			func(id pulsar.MessageID, _ *pulsar.ProducerMessage, err error) {
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				entries[fmt.Sprint(id.LedgerID(), ":", id.EntryID())] = true
+			})
+	}
+	if err := producer.FlushWithCtx(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want := len(payloads)
+	if oneBatch {
+		want = 1
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(entries) != want {
+		t.Fatalf("the messages were stored as %d entries, want %d", len(entries), want)
 	}
 }
 
@@ -295,6 +340,81 @@ func TestIntegrationFailedOutputIsRedelivered(t *testing.T) {
 	}
 	write(t, second, text(good, "one"))
 	expectBacklog(t, inputTopic, 0)
+}
+
+// One failed output can bring back more inputs than its own. Four inputs are
+// received, and one of each is written, dropped, failed and left in progress.
+func TestIntegrationWhichInputsAreDeliveredAgain(t *testing.T) {
+	t.Parallel()
+	all := []string{"written", "dropped", "failed", "in progress"}
+	for _, tt := range []struct {
+		name     string
+		kind     pulsar.SubscriptionType
+		oneBatch bool
+		want     []string
+	}{
+		{"shared", pulsar.Shared, false, []string{"failed"}},
+		{"key-shared", pulsar.KeyShared, false, []string{"failed"}},
+		{"exclusive", pulsar.Exclusive, false, []string{"failed", "in progress"}},
+		{"failover", pulsar.Failover, false, []string{"failed", "in progress"}},
+		{"shared-batch", pulsar.Shared, true, all},
+		{"key-shared-batch", pulsar.KeyShared, true, all},
+		{"exclusive-batch", pulsar.Exclusive, true, all},
+		{"failover-batch", pulsar.Failover, true, all},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			inputTopic, outputTopic := names(t)
+			client := connect(t, broker.settings(t, broker.encrypted), testOptions(&logBuffer{}))
+			publishEntries(t, client, inputTopic, tt.oneBatch, all...)
+			consumer := subscribeAs(t, client, tt.kind, inputTopic)
+			good, bad := produceTo(t, client, outputTopic), produceTo(t, client, outputTopic)
+			bad.close() // everything written to it fails
+
+			inputs := map[string]*Input{}
+			for range all {
+				input := receive(t, consumer)
+				inputs[string(input.Payload())] = input
+			}
+			write(t, inputs["written"], text(good, "one"))
+			if err := inputs["dropped"].Drop(); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, 10*time.Second, "two acknowledged inputs", func() bool {
+				return testutil.ToFloat64(consumer.metrics.acknowledged) == 2
+			})
+			if !tt.oneBatch {
+				// Pulsar knows about both, so they cannot come back by accident.
+				expectBacklog(t, inputTopic, 2)
+			}
+			write(t, inputs["failed"], text(bad, "two"))
+
+			got := map[string]*Input{}
+			for range tt.want {
+				input := receive(t, consumer)
+				got[string(input.Payload())] = input
+			}
+			for _, name := range tt.want {
+				if got[name] == nil {
+					t.Errorf("%q was not delivered again", name)
+				}
+			}
+			// Nothing else comes back.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if extra, err := consumer.Receive(ctx); err == nil {
+				t.Errorf("%q was also delivered again", extra.Payload())
+			}
+
+			for _, input := range got {
+				write(t, input, text(good, "one"))
+			}
+			if got["in progress"] == nil {
+				write(t, inputs["in progress"], text(good, "one"))
+			}
+			expectBacklog(t, inputTopic, 0)
+		})
+	}
 }
 
 // The connection is lost while a message is in progress, and comes back.

@@ -157,6 +157,17 @@ type Output struct {
 // acknowledges every input. If any output fails, all the inputs are delivered
 // again. One input can have many outputs, and many inputs can share them.
 //
+// A failed output can bring back more inputs than its own:
+//   - With an exclusive or failover subscription, every input that is not
+//     acknowledged yet, including those still in progress.
+//   - When inputs were published as one batch, the whole batch, with any
+//     subscription type. This includes inputs that were already acknowledged or
+//     dropped, which are then counted again in the metrics. An input that always
+//     fails repeats its whole batch every time.
+//
+// A program that keeps inputs in memory must therefore expect to receive an
+// input again while it still holds it, or after it has finished with it.
+//
 // Write returns before the outputs are confirmed. It waits only while a
 // producer's queue is full, until ctx ends or the send timeout passes, which
 // count as a failed output.

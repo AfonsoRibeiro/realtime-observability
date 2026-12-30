@@ -49,6 +49,15 @@ A received message cannot be acknowledged directly. It is given to one of these,
 
 Delivery is at least once: a failure can produce duplicates, but does not lose messages.
 
+One failed output can bring back more inputs than its own:
+
+| Case | Delivered again |
+|---|---|
+| Exclusive or failover subscription | Every input that is not acknowledged yet, including those still in progress |
+| Inputs published as one batch, with any subscription type | The whole batch, including inputs already acknowledged or dropped. The metrics count them again. |
+
+An input that always fails repeats its whole batch every time. A program that keeps inputs in memory, for example to add them up, must expect to receive the same input more than once.
+
 ## Tests
 
 The tests need Docker, Make, Go 1.21 or later, which downloads the exact version in `go.mod` by itself, and a C compiler such as `gcc`, which the Go race detector requires.

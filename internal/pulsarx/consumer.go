@@ -20,6 +20,13 @@ type ConsumerOptions struct {
 	Topics       []string
 	Subscription string
 	// Type is chosen by each program. The zero value is pulsar.Exclusive.
+	//
+	// It also decides what is delivered again after an output failed. With
+	// pulsar.Exclusive and pulsar.Failover it is every input that is not
+	// acknowledged yet, including those still in progress. With pulsar.Shared and
+	// pulsar.KeyShared it is only the inputs of that output. With any type, inputs
+	// published as one batch come back together, even those already acknowledged
+	// or dropped.
 	Type pulsar.SubscriptionType
 	// InitialPosition is only used when the subscription does not exist yet.
 	// The zero value starts with the messages that arrive from then on.
