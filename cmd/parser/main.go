@@ -89,6 +89,9 @@ func main() {
 }
 
 func run(s *settings, logger *slog.Logger) (err error) {
+	if err := checkNoLoop(s); err != nil {
+		return err
+	}
 	filters, err := jq.Load(*s.filtersDir)
 	if err != nil {
 		return err

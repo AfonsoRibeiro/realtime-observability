@@ -101,6 +101,8 @@ Every setting can also be an environment variable. The connections, logs and por
 
 Topics must be written in full, such as `persistent://tenant/namespace/topic`.
 
+The parser refuses to start if `DEST_TOPIC` or `ERROR_TOPIC` is also one of `SOURCE_TOPICS` and both connections have the same address, because it would read its own output. A topic and one of its partitions count as the same. Two different names for the same Pulsar server are not recognised.
+
 - **Several copies** can run at once with the same subscription, which is shared. Messages are therefore not kept in order.
 - **Delivery is at least once.** A message is acknowledged when all its results, and any error message, are confirmed. Otherwise Pulsar delivers it again, and results that were already written are written twice.
 - **Stopping:** on SIGTERM it finishes the messages in progress. This takes at most 27 seconds, less than the 30 seconds that Kubernetes allows by default.

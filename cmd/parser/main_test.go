@@ -32,6 +32,7 @@ func TestStartFailures(t *testing.T) {
 	}{
 		{"invalid filter", []string{"FILTERS_DIR=" + broken}, 1, []string{"broken.jq"}},
 		{"empty folder", []string{"FILTERS_DIR=" + empty}, 1, []string{empty}},
+		{"reads its own output", []string{"FILTERS_DIR=" + empty, "DEST_TOPIC=" + topic}, 1, []string{"DEST_TOPIC", topic, "SOURCE_TOPICS"}},
 		{"short topics", []string{"FILTERS_DIR=" + empty, "SOURCE_TOPICS=" + topic + ",short-in", "DEST_TOPIC=short-out", "ERROR_TOPIC=short-error"},
 			2, []string{"SOURCE_TOPICS", "short-in", "DEST_TOPIC", "short-out", "ERROR_TOPIC", "short-error"}},
 		{"nothing set", []string{"SOURCE_TOPICS=", "DEST_TOPIC=", "SOURCE_SUBSCRIPTION="}, 2,
@@ -43,7 +44,7 @@ func TestStartFailures(t *testing.T) {
 			cmd.Env = append([]string{
 				"PARSER_TEST_CHILD=1", "SOURCE_PULSAR_URL=pulsar://localhost:1", "SOURCE_ALLOW_INSECURE=true",
 				"DEST_PULSAR_URL=pulsar://localhost:1", "DEST_ALLOW_INSECURE=true",
-				"SOURCE_TOPICS=" + topic, "DEST_TOPIC=" + topic, "SOURCE_SUBSCRIPTION=example",
+				"SOURCE_TOPICS=" + topic, "DEST_TOPIC=" + topic + "-out", "SOURCE_SUBSCRIPTION=example",
 			}, tt.env...)
 			out, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
