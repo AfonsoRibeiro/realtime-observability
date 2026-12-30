@@ -23,6 +23,9 @@ import (
 	"github.com/AfonsoRibeiro/realtime-observability/internal/config"
 )
 
+// topicPrefix is the tenant and namespace that a new Pulsar already has.
+const topicPrefix = "persistent://public/default/"
+
 // The version of Pulsar to test with. Change it with PULSAR_VERSION.
 const defaultPulsarVersion = "5.0.2"
 
@@ -113,7 +116,7 @@ func startBroker(ctx context.Context) (*testBroker, error) {
 	}
 	for port, use := range map[string]func(string){
 		"6651/tcp": b.encrypted.forwardTo, "6661/tcp": b.cuttable.forwardTo, "6660/tcp": b.plain.forwardTo,
-		"8080/tcp": func(address string) { b.admin = "http://" + address + "/admin/v2/persistent/public/default/" },
+		"8080/tcp": func(address string) { b.admin = "http://" + address + "/admin/v2/" },
 	} {
 		address, err := b.container.PortEndpoint(ctx, port, "")
 		if err != nil {
@@ -130,11 +133,16 @@ func (b *testBroker) settings(t *testing.T, through *proxy) config.Connection {
 	return tlsSettings(t, "pulsar+ssl://localhost:"+through.port, b.ca.issue("client"), b.ca)
 }
 
+// topicURL returns the address of a topic in the admin API.
+func (b *testBroker) topicURL(topic string) string {
+	return b.admin + strings.Replace(topic, "://", "/", 1)
+}
+
 // backlog returns how many messages of a subscription are not acknowledged,
 // according to Pulsar itself.
 func (b *testBroker) backlog(t *testing.T, topic, subscription string) int {
 	t.Helper()
-	response, err := http.Get(b.admin + topic + "/stats?getPreciseBacklog=true")
+	response, err := http.Get(b.topicURL(topic) + "/stats?getPreciseBacklog=true")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +165,7 @@ func (b *testBroker) backlog(t *testing.T, topic, subscription string) int {
 // terminate makes Pulsar refuse every new message to a topic.
 func (b *testBroker) terminate(t *testing.T, topic string) {
 	t.Helper()
-	response, err := http.Post(b.admin+topic+"/terminate", "application/json", strings.NewReader(""))
+	response, err := http.Post(b.topicURL(topic)+"/terminate", "application/json", strings.NewReader(""))
 	if err != nil {
 		t.Fatal(err)
 	}

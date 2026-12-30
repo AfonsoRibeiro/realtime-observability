@@ -24,6 +24,7 @@ var errNoAnswer = errors.New("pulsarx: the output was not confirmed in time")
 
 // ProducerOptions describes where outputs are written.
 type ProducerOptions struct {
+	// Topic must be written in full: see CheckTopic.
 	Topic string
 	// SendTimeout is how long to wait for Pulsar to confirm an output before it
 	// counts as failed. Default: 30 seconds.
@@ -54,10 +55,11 @@ type Producer struct {
 	closed bool
 }
 
-// NewProducer creates a producer. It waits until Pulsar has accepted it.
+// NewProducer creates a producer. It waits until Pulsar has accepted it. A topic
+// that is not written in full is refused before anything is sent to Pulsar.
 func (c *Client) NewProducer(options ProducerOptions) (*Producer, error) {
-	if options.Topic == "" {
-		return nil, errors.New("pulsarx: a producer needs a topic")
+	if err := CheckTopic(options.Topic); err != nil {
+		return nil, err
 	}
 	if options.SendTimeout < 0 {
 		return nil, errors.New("pulsarx: a producer needs a send timeout, or failures would never be noticed")

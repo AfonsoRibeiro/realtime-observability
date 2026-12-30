@@ -148,7 +148,7 @@ func expectBacklog(t *testing.T, topic string, want int) {
 // names returns topics that only this test uses.
 func names(t *testing.T) (input, output string) {
 	base := strings.ReplaceAll(strings.ToLower(t.Name()), "/", "-")
-	return base + "-input", base + "-output"
+	return topicPrefix + base + "-input", topicPrefix + base + "-output"
 }
 
 func TestIntegrationMessagesOverMutualTLS(t *testing.T) {
@@ -242,7 +242,7 @@ func TestIntegrationRefusedConnections(t *testing.T) {
 			options := testOptions(logs)
 			options.OperationTimeout = 2 * time.Second
 			client := connect(t, settings, options)
-			_, err := client.Subscribe(ConsumerOptions{Topics: []string{"refused"}, Subscription: testSubscription})
+			_, err := client.Subscribe(ConsumerOptions{Topics: []string{topicPrefix + "refused"}, Subscription: testSubscription})
 			if err == nil {
 				t.Fatal("the connection was accepted")
 			}
@@ -351,8 +351,11 @@ func TestIntegrationSeveralTopics(t *testing.T) {
 	for _, topic := range topics {
 		publishEntries(t, client, topic, false, "written "+topic, "failed "+topic)
 	}
-	// The Pulsar client changes the names in the slice that it is given.
-	consumer := subscribe(t, client, slices.Clone(topics)...)
+	given := slices.Clone(topics)
+	consumer := subscribe(t, client, given...)
+	if !slices.Equal(given, topics) {
+		t.Errorf("subscribing changed the list of topics from %q to %q", topics, given)
+	}
 	good, bad := produceTo(t, client, outputTopic), produceTo(t, client, outputTopic)
 	bad.close() // everything written to it fails
 

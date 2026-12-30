@@ -161,7 +161,7 @@ func tryToSubscribe(t *testing.T, settings config.Connection, logs *logBuffer) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		client.raw.Subscribe(pulsar.ConsumerOptions{Topic: "example-topic", SubscriptionName: "example"})
+		client.raw.Subscribe(pulsar.ConsumerOptions{Topic: exampleTopic, SubscriptionName: "example"})
 	}()
 	t.Cleanup(func() {
 		client.raw.Close()
@@ -218,12 +218,14 @@ type fakeClient struct {
 	producer        fakeProducer
 	consumerOptions pulsar.ConsumerOptions
 	producerOptions pulsar.ProducerOptions
+	calls           int // how many consumers and producers were asked for
 }
 
 func (f *fakeClient) TopicPartitions(string) ([]string, error) { return nil, f.probe() }
 func (f *fakeClient) Close()                                   {}
 
 func (f *fakeClient) Subscribe(options pulsar.ConsumerOptions) (pulsar.Consumer, error) {
+	f.calls++
 	f.consumerOptions = options
 	return struct {
 		*fakeConsumer
@@ -232,6 +234,7 @@ func (f *fakeClient) Subscribe(options pulsar.ConsumerOptions) (pulsar.Consumer,
 }
 
 func (f *fakeClient) CreateProducer(options pulsar.ProducerOptions) (pulsar.Producer, error) {
+	f.calls++
 	f.producerOptions = options
 	return struct {
 		*fakeProducer
@@ -253,7 +256,7 @@ func newFakeClient() (*Client, *fakeClient) {
 
 func TestConsumerOptionsReachTheClient(t *testing.T) {
 	t.Parallel()
-	for _, topics := range [][]string{{"one"}, {"one", "two", "three"}} {
+	for _, topics := range [][]string{{exampleTopic}, {exampleTopic, exampleTopic + "-2", exampleTopic + "-3"}} {
 		client, raw := newFakeClient()
 		if _, err := client.Subscribe(ConsumerOptions{
 			Topics: topics, Subscription: "example", Type: pulsar.KeyShared,
@@ -283,11 +286,11 @@ func TestSendTimeoutReachesTheClient(t *testing.T) {
 	t.Parallel()
 	for given, want := range map[time.Duration]time.Duration{0: defaultSendTimeout, 7 * time.Second: 7 * time.Second} {
 		client, raw := newFakeClient()
-		producer, err := client.NewProducer(ProducerOptions{Topic: "example-topic", SendTimeout: given})
+		producer, err := client.NewProducer(ProducerOptions{Topic: exampleTopic, SendTimeout: given})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := raw.producerOptions; got.SendTimeout != want || got.Topic != "example-topic" {
+		if got := raw.producerOptions; got.SendTimeout != want || got.Topic != exampleTopic {
 			t.Errorf("send timeout %v: got %v for topic %q, want %v", given, got.SendTimeout, got.Topic, want)
 		}
 		if producer.deadline != want+sendGrace {
@@ -303,10 +306,10 @@ func TestShutdownClosesWhatTheClientCreated(t *testing.T) {
 	t.Parallel()
 	client, raw := newFakeClient()
 	raw.producer.onClose = func() { raw.consumer.record("close-producer") }
-	if _, err := client.Subscribe(ConsumerOptions{Topics: []string{"example-topic"}, Subscription: "example"}); err != nil {
+	if _, err := client.Subscribe(ConsumerOptions{Topics: []string{exampleTopic}, Subscription: "example"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.NewProducer(ProducerOptions{Topic: "example-topic"}); err != nil {
+	if _, err := client.NewProducer(ProducerOptions{Topic: exampleTopic}); err != nil {
 		t.Fatal(err)
 	}
 	if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
@@ -324,11 +327,11 @@ func TestNothingIsCreatedAfterShutdown(t *testing.T) {
 	if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
 		t.Fatal(err)
 	}
-	consumer, err := client.Subscribe(ConsumerOptions{Topics: []string{"example-topic"}, Subscription: "example"})
+	consumer, err := client.Subscribe(ConsumerOptions{Topics: []string{exampleTopic}, Subscription: "example"})
 	if consumer != nil || !errors.Is(err, ErrStopped) {
 		t.Errorf("got a consumer: %t, error %v", consumer != nil, err)
 	}
-	producer, err := client.NewProducer(ProducerOptions{Topic: "example-topic"})
+	producer, err := client.NewProducer(ProducerOptions{Topic: exampleTopic})
 	if producer != nil || !errors.Is(err, ErrStopped) {
 		t.Errorf("got a producer: %t, error %v", producer != nil, err)
 	}
@@ -365,7 +368,7 @@ func TestReady(t *testing.T) {
 	if client.Ready() == nil {
 		t.Error("ready before connecting")
 	}
-	client.connected("example-topic")
+	client.connected(exampleTopic)
 	if err := client.Ready(); err != nil {
 		t.Errorf("not ready after connecting: %v", err)
 	}

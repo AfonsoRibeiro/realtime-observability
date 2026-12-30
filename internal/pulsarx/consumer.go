@@ -17,6 +17,7 @@ var ErrAlreadyUsed = errors.New("pulsarx: input was already written or dropped")
 
 // ConsumerOptions describes a subscription.
 type ConsumerOptions struct {
+	// Topics must be written in full: see CheckTopic.
 	Topics       []string
 	Subscription string
 	// Type is chosen by each program. The zero value is pulsar.Exclusive.
@@ -59,10 +60,16 @@ type Consumer struct {
 	idle       chan struct{} // set while waiting for the inputs in progress
 }
 
-// Subscribe creates a consumer. It waits until Pulsar has accepted it.
+// Subscribe creates a consumer. It waits until Pulsar has accepted it. A topic
+// that is not written in full is refused before anything is sent to Pulsar.
 func (c *Client) Subscribe(options ConsumerOptions) (*Consumer, error) {
 	if len(options.Topics) == 0 || options.Subscription == "" {
 		return nil, errors.New("pulsarx: a consumer needs a topic and a subscription name")
+	}
+	for _, topic := range options.Topics {
+		if err := CheckTopic(topic); err != nil {
+			return nil, err
+		}
 	}
 	rawOptions := pulsar.ConsumerOptions{
 		SubscriptionName:            options.Subscription,
@@ -73,6 +80,8 @@ func (c *Client) Subscribe(options ConsumerOptions) (*Consumer, error) {
 	if len(options.Topics) == 1 {
 		rawOptions.Topic = options.Topics[0]
 	} else {
+		// The client writes the full names into this slice. They already are, so
+		// the caller's list does not change.
 		rawOptions.Topics = options.Topics
 	}
 	raw, err := c.raw.Subscribe(rawOptions)

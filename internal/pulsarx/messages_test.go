@@ -103,7 +103,7 @@ func newFixture() *fixture {
 	logger := slog.New(slog.DiscardHandler)
 	f.client = newClient(&fakeClient{}, logger, Options{Metrics: f.metrics})
 	f.consumer = newConsumer(f.rawConsumer, logger, f.metrics.consumer("example"))
-	f.producer = newProducer(f.rawProducer, logger, f.metrics.producer("example-topic"), time.Minute)
+	f.producer = newProducer(f.rawProducer, logger, f.metrics.producer(exampleTopic), time.Minute)
 	f.client.consumers = []*Consumer{f.consumer}
 	f.client.producers = []*Producer{f.producer}
 	return f

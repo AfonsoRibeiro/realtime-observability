@@ -38,6 +38,15 @@ The three files are required unless insecure connections are allowed. They are r
 | `PROFILING_ENABLED` | `false` | Serves `/debug/pprof/`, only to the same machine or pod |
 | `PROFILING_PORT` | `6060` | Port of the profiles |
 
+### Topics
+
+Every topic, for consumers and producers, must be written in full, with its tenant and namespace:
+
+- `persistent://tenant/namespace/topic`
+- `non-persistent://tenant/namespace/topic`
+
+Anything else, such as the short name `topic`, is refused with an error before anything is sent to Pulsar. `pulsarx.CheckTopic` makes the same check, so a program can use it on its settings when it starts.
+
 ### Messages
 
 A received message cannot be acknowledged directly. It is given to one of these, exactly once:
