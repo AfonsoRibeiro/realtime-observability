@@ -6,15 +6,24 @@ Development follows [docs/development-workflow.md](docs/development-workflow.md)
 Architecture decisions are in [docs/architecture.md](docs/architecture.md).
 Deployment decisions are in [docs/deployment.md](docs/deployment.md).
 
+## Programs
+
+| Program | Purpose |
+|---|---|
+| [parser](docs/parser.md) | Transforms JSON messages using jq filters |
+
+The aggregator, monitors and indexer do not exist yet.
+
 ## Packages
 
-The programs do not exist yet. These are the packages they will share.
+These are the packages the programs share.
 
 | Package | Purpose |
 |---|---|
 | `internal/config` | Reads settings from flags and environment variables, and hides secrets |
 | `internal/telemetry` | JSON logs, metrics, health checks and optional profiling |
 | `internal/pulsarx` | Pulsar connections with client certificates, and message handling that does not lose messages |
+| `internal/jq` | Loads, checks and runs jq filters |
 
 ### Settings
 
@@ -57,6 +66,8 @@ A received message cannot be acknowledged directly. It is given to one of these,
 `Shutdown` stops receiving, waits for the messages in progress within a time limit, and closes the connections within a second time limit. The program must be allowed to run for the sum of both after it is told to stop. Messages that did not finish are delivered again.
 
 Delivery is at least once: a failure can produce duplicates, but does not lose messages.
+
+The Pulsar client sometimes closes a consumer or producer for good, for example because its topic was terminated or deleted. `Client.Closed` then tells the program, which should stop, and `Ready` returns the reason. Producers are checked every 5 seconds, even if nothing is being written.
 
 One failed output can bring back more inputs than its own:
 
