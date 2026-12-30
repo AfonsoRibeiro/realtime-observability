@@ -1,0 +1,12 @@
+# Everything is excluded, except the files the build needs.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+cmd/**
+internal/**
+!cmd/**/*.go
+!internal/**/*.go
+**/*_test.go
+internal/pulsartest

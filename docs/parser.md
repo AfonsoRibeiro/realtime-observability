@@ -105,10 +105,11 @@ Topics must be written in full, such as `persistent://tenant/namespace/topic`.
 
 ## Metrics
 
-Served on `/metrics`. The labels are only names from the settings, filter names and the two reasons.
+Served on `/metrics`. The labels are only the build, names from the settings, filter names and the two reasons.
 
 | Metric | Labels | Meaning |
 |---|---|---|
+| `pipeline_build_info` | `version`, `commit`, `go_version` | Always 1. The labels tell which build is running. |
 | `pipeline_messages_received_total` | `subscription` | Messages received |
 | `pipeline_messages_acknowledged_total` | `subscription` | Messages finished, including the dropped ones |
 | `pipeline_messages_dropped_total` | `subscription` | Messages with nothing to write: no filter wanted them, or they failed without an error topic |

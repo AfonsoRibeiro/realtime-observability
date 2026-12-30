@@ -46,11 +46,12 @@ func NewLogger(output io.Writer, level slog.Leveler) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(output, &slog.HandlerOptions{Level: level}))
 }
 
-// NewRegistry creates a metrics registry that already includes the Go runtime
-// and process metrics.
+// NewRegistry creates a metrics registry that already includes the build, the
+// Go runtime and the process metrics.
 func NewRegistry() *prometheus.Registry {
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(
+		newBuildInfo(),
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

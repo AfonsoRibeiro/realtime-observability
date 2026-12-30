@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -92,6 +93,21 @@ func TestEndpoints(t *testing.T) {
 	}
 	if code, body := get(t, s.Address(), "/metrics"); code != 200 || !strings.Contains(body, "go_goroutines") {
 		t.Errorf("/metrics: %d %s", code, body)
+	}
+}
+
+func TestBuild(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	NewLogger(&out, slog.LevelInfo).Info("starting", Build())
+	want := `"build":{"version":"dev","commit":"unknown","go_version":"` + runtime.Version() + `"}`
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("got %s, want %s", out.String(), want)
+	}
+	_, metrics := get(t, startServer(t, false).Address(), "/metrics")
+	want = `pipeline_build_info{commit="unknown",go_version="` + runtime.Version() + `",version="dev"} 1`
+	if !strings.Contains(metrics, "\n"+want+"\n") {
+		t.Errorf("missing metric %s", want)
 	}
 }
 
