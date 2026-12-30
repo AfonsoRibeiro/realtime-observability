@@ -100,7 +100,7 @@ Topics must be written in full, such as `persistent://tenant/namespace/topic`.
 
 - **Several copies** can run at once with the same subscription, which is shared. Messages are therefore not kept in order.
 - **Delivery is at least once.** A message is acknowledged when all its results, and any error message, are confirmed. Otherwise Pulsar delivers it again, and results that were already written are written twice.
-- **Stopping:** on SIGTERM it finishes the messages in progress. This takes at most 27 seconds, less than the 30 seconds that Kubernetes allows by default.
+- **Stopping:** on SIGTERM it finishes the messages in progress. This takes at most 27 seconds, and the deployment allows 40.
 - **Closed connections:** if the Pulsar client closes a producer or consumer for good, for example because the topic was terminated, the parser logs the reason and stops with exit code 1. It is checked every 5 seconds. Nothing is lost, but it cannot work until the topic is fixed or the setting is changed.
 
 ## Metrics

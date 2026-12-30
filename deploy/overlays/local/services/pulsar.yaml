@@ -1,0 +1,84 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: pulsar
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: pulsar
+  ports:
+    - {name: cluster, port: 6651, targetPort: cluster}
+    # For clients on this computer, at pulsar+ssl://localhost:26651.
+    - {name: computer, port: 26651, targetPort: computer, nodePort: 30651}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pulsar
+  labels:
+    app.kubernetes.io/name: pulsar
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pulsar
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pulsar
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pulsar
+          image: apachepulsar/pulsar:5.0.2@sha256:76f97de0c6a2935f7744a9eadad4e78d17d30c8e57c6bd51712a388a70140c40
+          command:
+            - sh
+            - -c
+            - >-
+              bin/apply-config-from-env.py conf/standalone.conf &&
+              exec bin/pulsar standalone --no-functions-worker --no-stream-storage
+          env:
+            - {name: PULSAR_MEM, value: "-Xms384m -Xmx384m -XX:MaxDirectMemorySize=384m"}
+            - {name: PULSAR_PREFIX_tlsCertificateFilePath, value: /certificates/tls.crt}
+            - {name: PULSAR_PREFIX_tlsKeyFilePath, value: /certificates/tls.key}
+            - {name: PULSAR_PREFIX_tlsTrustCertsFilePath, value: /certificates/ca.crt}
+            - {name: PULSAR_PREFIX_tlsRequireTrustedClientCertOnConnect, value: "true"}
+            # The ports without encryption, 6650 and 8080, answer only inside this
+            # container. The others need a client certificate.
+            - {name: PULSAR_PREFIX_bindAddress, value: 127.0.0.1}
+            - name: PULSAR_PREFIX_bindAddresses
+              value: cluster:pulsar+ssl://0.0.0.0:6651,computer:pulsar+ssl://0.0.0.0:6661
+            # "make local-down" removes the topics of a plan with everything in them.
+            - {name: PULSAR_PREFIX_forceDeleteNamespaceAllowed, value: "true"}
+            - {name: PULSAR_PREFIX_internalListenerName, value: internal}
+            - name: PULSAR_PREFIX_advertisedListeners
+              value: internal:pulsar://127.0.0.1:6650,internal:http://127.0.0.1:8080,cluster:pulsar+ssl://pulsar.services:6651,computer:pulsar+ssl://localhost:26651
+          ports:
+            - {name: cluster, containerPort: 6651}
+            - {name: computer, containerPort: 6661}
+          readinessProbe:
+            exec:
+              command: [curl, -fsS, -o, /dev/null, "http://127.0.0.1:8080/admin/v2/namespaces/public/default"]
+            periodSeconds: 2
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 250m, memory: 1Gi}
+            limits: {memory: 1536Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: certificates, mountPath: /certificates, readOnly: true}
+      volumes:
+        - name: certificates
+          secret:
+            secretName: pulsar-certificates

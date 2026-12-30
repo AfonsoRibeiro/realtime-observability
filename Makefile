@@ -9,7 +9,8 @@ VERSION ?= dev
 COMMIT = $(shell git rev-parse HEAD)$(if $(shell git status --porcelain --untracked-files=normal),-dirty)
 IMAGE ?= realtime-observability/$(PROGRAM):$(VERSION)
 
-.PHONY: test fmt-check vet test-unit test-integration image image-check test-image tools-check
+.PHONY: test fmt-check vet test-unit test-integration image image-check test-image tools-check \
+	cluster-up cluster-down local-up local-test local-down
 
 # Runs everything. "make -j test" runs the parts at the same time.
 test: fmt-check vet test-unit test-integration
@@ -22,6 +23,7 @@ vet:
 	$(GO) vet ./...
 	$(GO) vet -tags integration ./...
 	$(GO) vet -tags integration,image ./...
+	$(GO) vet -tags local ./...
 
 test-unit:
 	$(GO) test -race -timeout 2m ./...
@@ -46,3 +48,30 @@ test-image: image
 # Checks that the tools for images and local deployments are installed.
 tools-check:
 	$(GO) run ./tools/toolscheck
+
+# The plan to deploy locally, such as plan-003, taken from the name of the branch.
+PLAN ?= $(shell git branch --show-current | sed -nE 's|^plan/([0-9]+)-.*|plan-\1|p')
+# The programs of the local deployment: one folder each.
+LOCAL_PROGRAMS = $(notdir $(patsubst %/kustomization.yaml,%,$(wildcard deploy/overlays/local/programs/*/kustomization.yaml)))
+
+# Creates the kind cluster that all plans share, with Pulsar and Prometheus. It
+# does nothing if they are running. It never uses your other Kubernetes settings.
+cluster-up: tools-check
+	$(GO) run ./tools/local cluster-up
+
+# Removes that cluster, with the deployments of EVERY plan.
+cluster-down:
+	$(GO) run ./tools/local cluster-down
+
+# Runs the programs of one plan in the cluster. Run it again to apply changes.
+local-up: cluster-up
+	@for program in $(LOCAL_PROGRAMS); do $(MAKE) image PROGRAM=$$program VERSION=$(PLAN) || exit 1; done
+	$(GO) run ./tools/local -plan=$(PLAN) up
+
+# Tests that deployment. It needs local-up first, and can run many times.
+local-test:
+	PLAN=$(PLAN) $(GO) test -count=1 -v -timeout 10m -tags local -run '^TestLocal' ./tools/local
+
+# Removes the programs and topics of that plan only.
+local-down:
+	$(GO) run ./tools/local -plan=$(PLAN) down

@@ -1,0 +1,29 @@
+# What every plan shares.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: services
+resources:
+  - namespace.yaml
+  - pulsar.yaml
+  - prometheus.yaml
+configMapGenerator:
+  - name: prometheus-config
+    files:
+      - prometheus.yml
+# "make cluster-up" puts these files in the copy. They are never in git. Every
+# plan reads the client certificate from the cluster, so its name is fixed.
+secretGenerator:
+  - name: pulsar-certificates
+    type: kubernetes.io/tls
+    options: {disableNameSuffixHash: true}
+    files:
+      - certificates/server/tls.crt
+      - certificates/server/tls.key
+      - certificates/server/ca.crt
+  - name: client-certificates
+    type: kubernetes.io/tls
+    options: {disableNameSuffixHash: true}
+    files:
+      - certificates/client/tls.crt
+      - certificates/client/tls.key
+      - certificates/client/ca.crt

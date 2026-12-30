@@ -91,4 +91,6 @@ The tests need Docker, Make, Go 1.21 or later, which downloads the exact version
 
 `make test-image` is separate, because it builds images and downloads the vulnerability database of Trivy. See [container images](docs/deployment.md#container-images).
 
+`make local-up` runs everything in a Kubernetes cluster on this computer, and `make local-test` tests it. See [local deployment](docs/deployment.md#local-deployment).
+
 `make test-integration PULSAR_VERSION=x.y.z` tests with another version of Pulsar.
