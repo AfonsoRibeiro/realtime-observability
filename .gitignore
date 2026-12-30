@@ -1,2 +1,4 @@
 # Local working plans, never committed
 /plans/
+# The local deployment: its kubeconfig, throwaway certificates and copied files
+/.local/

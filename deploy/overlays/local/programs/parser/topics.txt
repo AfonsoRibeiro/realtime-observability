@@ -1,0 +1,3 @@
+persistent://example/plan-000/input
+persistent://example/plan-000/output
+persistent://example/plan-000/errors

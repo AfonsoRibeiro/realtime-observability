@@ -1,0 +1,19 @@
+# The programs of one plan. "make local-up" copies these files to .local/deploy
+# and writes the name of the plan instead of plan-000.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: plan-000
+resources:
+  - namespace.yaml
+  - parser
+patches:
+  # As OpenShift does: a high user ID that is not in any image.
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/securityContext/runAsUser
+        value: 1000660000
+      - op: add
+        path: /spec/template/spec/securityContext/runAsGroup
+        value: 0

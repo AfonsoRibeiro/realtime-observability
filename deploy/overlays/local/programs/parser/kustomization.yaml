@@ -1,0 +1,24 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../../base/parser
+images:
+  - name: realtime-observability/parser
+    newTag: plan-000
+configMapGenerator:
+  - name: parser-settings
+    behavior: merge
+    envs:
+      - settings.env
+  - name: parser-filters
+    files:
+      - filters/requests.jq
+      - filters/required.jq
+# "make local-up" puts these files in the copy. They are never in git.
+secretGenerator:
+  - name: parser-certificates
+    type: kubernetes.io/tls
+    files:
+      - certificates/tls.crt
+      - certificates/tls.key
+      - certificates/ca.crt

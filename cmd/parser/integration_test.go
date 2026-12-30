@@ -62,6 +62,7 @@ func TestMain(m *testing.M) {
 // testPulsar reads and writes the topics of one test.
 type testPulsar struct {
 	client                pulsar.Client
+	command               func(env []string) *exec.Cmd // how to start the parser
 	input, output, errors string
 }
 
@@ -79,7 +80,12 @@ func newTestPulsar(t *testing.T) *testPulsar {
 	}
 	t.Cleanup(client.Close)
 	base := pulsartest.TopicPrefix + "parser-" + strings.ReplaceAll(strings.ToLower(t.Name()), "/", "-")
-	return &testPulsar{client, base + "-input", base + "-output", base + "-errors"}
+	command := func(env []string) *exec.Cmd {
+		cmd := exec.Command(program)
+		cmd.Env = env
+		return cmd
+	}
+	return &testPulsar{client, command, base + "-input", base + "-output", base + "-errors"}
 }
 
 func (p *testPulsar) publish(t *testing.T, messages ...*pulsar.ProducerMessage) {
@@ -167,21 +173,20 @@ func (p *testPulsar) start(t *testing.T, filters map[string]string, env ...strin
 	_, port, _ := net.SplitHostPort(socket.Addr().String())
 	socket.Close()
 
-	run := &process{
-		cmd: exec.Command(program), logs: &pulsartest.LogBuffer{},
-		exited: make(chan struct{}), url: "http://127.0.0.1:" + port,
-	}
-	run.cmd.Stdout, run.cmd.Stderr = run.logs, run.logs
-	run.cmd.Env = []string{
+	settings := []string{
 		"FILTERS_DIR=" + writeFilters(t, filters), "SOURCE_TOPICS=" + p.input, "SOURCE_SUBSCRIPTION=" + testSubscription,
 		"DEST_TOPIC=" + p.output, "HTTP_PORT=" + port, "LOG_LEVEL=debug",
 	}
 	for _, name := range []string{"SOURCE", "DEST"} {
 		s := broker.Settings(t, broker.Encrypted)
-		run.cmd.Env = append(run.cmd.Env, name+"_PULSAR_URL="+s.PulsarURL, name+"_TLS_CERT_FILE="+s.TLSCertFile,
+		settings = append(settings, name+"_PULSAR_URL="+s.PulsarURL, name+"_TLS_CERT_FILE="+s.TLSCertFile,
 			name+"_TLS_KEY_FILE="+s.TLSKeyFile, name+"_TLS_CA_FILE="+s.TLSCAFile)
 	}
-	run.cmd.Env = append(run.cmd.Env, env...)
+	run := &process{
+		cmd: p.command(append(settings, env...)), logs: &pulsartest.LogBuffer{},
+		exited: make(chan struct{}), url: "http://127.0.0.1:" + port,
+	}
+	run.cmd.Stdout, run.cmd.Stderr = run.logs, run.logs
 	if err := run.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

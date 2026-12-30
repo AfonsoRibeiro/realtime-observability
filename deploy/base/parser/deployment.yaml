@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parser
+  labels:
+    app.kubernetes.io/name: parser
+    app.kubernetes.io/part-of: realtime-observability
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: parser
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: parser
+        # Prometheus collects metrics from every pod with this label.
+        app.kubernetes.io/part-of: realtime-observability
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Longer than the limits of the parser together: 20s for the messages in
+      # progress, 5s for the connections and 2s for the HTTP server.
+      terminationGracePeriodSeconds: 40
+      # There is no user ID here, because OpenShift chooses one.
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: parser
+          image: realtime-observability/parser
+          envFrom:
+            - configMapRef:
+                name: parser-settings
+          ports:
+            - name: metrics
+              containerPort: 7700
+          startupProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: filters, mountPath: /filters, readOnly: true}
+            - {name: certificates, mountPath: /certificates, readOnly: true}
+      volumes:
+        - name: filters
+          configMap:
+            name: parser-filters
+        - name: certificates
+          secret:
+            secretName: parser-certificates

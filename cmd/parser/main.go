@@ -80,7 +80,7 @@ func main() {
 	s := register(set)
 	set.LoadOrExit()
 	logger := telemetry.NewLogger(os.Stdout, s.telemetry.LogLevel)
-	logger.Info("starting the parser", "settings", set)
+	logger.Info("starting the parser", telemetry.Build(), "settings", set)
 	if err := run(s, logger); err != nil {
 		logger.Error("the parser stopped because of a problem", "error", err)
 		os.Exit(1)
