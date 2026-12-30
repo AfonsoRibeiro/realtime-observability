@@ -3,6 +3,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,6 +23,8 @@ func TestImageWithProblemsIsRefused(t *testing.T) {
 	if err := run(image, "parser", dockerfile); err != nil {
 		t.Errorf("the image without changes was refused: %v", err)
 	}
+	// Looks like an access key, but is not one and is different in every run.
+	accessKey := "AKIA" + rand.Text()[:16]
 	for name, test := range map[string]struct {
 		file    string
 		content []byte
@@ -31,9 +34,16 @@ func TestImageWithProblemsIsRefused(t *testing.T) {
 		"certificate": {"data", fakePEM("CERTIFICATE"), "data has a certificate"},
 		"env":         {".env", []byte("EXAMPLE=1\n"), ".env has the name of a confidential file"},
 		"unexpected":  {"notes.txt", []byte("example\n"), "notes.txt is not expected"},
+		"trivy-secret":  {"notes.txt", []byte("aws_access_key_id = " + accessKey + "\n"), "Trivy found a secret\n"},
+		"trivy-program": {"program", []byte("\x7fELF\x00\x01" + accessKey + "\x00\x01"), "Trivy found a secret inside the program\n"},
+		"trivy-package": {"node_modules/lodash/package.json", []byte(`{"name":"lodash","version":"4.17.4"}`),
+			"Trivy found a vulnerability\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, test.file)), 0o700); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(filepath.Join(dir, test.file), test.content, 0o600); err != nil {
 				t.Fatal(err)
 			}

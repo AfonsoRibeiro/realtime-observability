@@ -25,7 +25,7 @@ flowchart LR
 | `make test-image` | Runs the image against a real Pulsar with the limits of OpenShift, and tests that `image-check` refuses bad images. Only for the parser for now. |
 | `make tools-check` | Tells which tools are missing or too old, and how to install them. It installs nothing. |
 
-- **Version:** the first log line and the metric `pipeline_build_info` show the version and commit. The commit ends in `-dirty` if there were changes not committed. Without `make image` they are `dev` and `unknown`.
+- **Version:** the first log line and the metric `pipeline_build_info` show the version and commit. The commit ends in `-dirty` if any file was changed or was not in git. Without `make image` they are `dev` and `unknown`.
 - **User:** it works with any user ID and a read-only file system. The default is 65532.
 - **Updates:** both images in the `Dockerfile` are pinned by digest. To update one, change its tag and digest there.
 
@@ -33,8 +33,8 @@ flowchart LR
 
 | Check | Refused |
 |---|---|
-| Trivy | Any `HIGH` or `CRITICAL` vulnerability, with or without a fix, and any secret |
+| Trivy | Any `HIGH` or `CRITICAL` vulnerability, with or without a fix, and any secret, also in the text inside the program |
 | Files, in every layer, including those deleted later | Anything other than the base image and the program; keys, certificates other than the public CAs of the base, and `.env` files |
 | Settings | Variables, labels or build steps that are not expected, or a user that is root |
 
-It lists everything it finds in the image, for the manual check that a release also needs. Trivy does not look for secrets inside the program itself; the content check does, but only for keys and certificates in PEM format. The database of Trivy is updated when needed and kept in `~/.cache/realtime-observability`.
+It lists everything it finds in the image, for the manual check that a release also needs. **No scan finds every secret.** Trivy knows only the formats of common ones, and can miss a token or a password written in the code. Never put one there, and always do the manual check. The database of Trivy is updated when needed and kept in `~/.cache/realtime-observability`.

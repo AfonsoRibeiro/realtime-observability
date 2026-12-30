@@ -30,6 +30,9 @@ var (
 
 	confidentialName = regexp.MustCompile(`(?i)(^|/)(\.env(\..*)?|[^/]*\.(env|key|pem|p12|pfx|jks|keystore|crt|cer|der)|id_(rsa|dsa|ecdsa|ed25519))$`)
 
+	// Text long enough to be part of a secret.
+	programText = regexp.MustCompile(`[\t\n\r\x20-\x7e]{8,}`)
+
 	// Every build step that the Dockerfile adds to the base image.
 	expectedStep = regexp.MustCompile(`^(ARG (VERSION|COMMIT)=\S*` +
 		`|LABEL org\.opencontainers\.image\.version=\S* org\.opencontainers\.image\.revision=\S*` +
@@ -81,6 +84,24 @@ func checkContent(imageFile, baseFile, programPath string) error {
 		problems = append(problems, errors.New(problem))
 	}
 	return errors.Join(problems...)
+}
+
+// writeProgramText writes the readable text of every /program in an image, one
+// piece per line.
+func writeProgramText(imageFile, textFile string) error {
+	img, err := readImage(imageFile)
+	if err != nil {
+		return err
+	}
+	var text [][]byte
+	for _, layer := range img.layers {
+		for _, f := range layer {
+			if path.Clean(f.Name) == programFile {
+				text = append(text, programText.FindAll(f.content, -1)...)
+			}
+		}
+	}
+	return os.WriteFile(textFile, bytes.Join(text, []byte("\n")), 0o600)
 }
 
 func (img *image) problems(base *image, programPath string) []string {

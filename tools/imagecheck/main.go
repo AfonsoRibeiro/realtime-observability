@@ -53,9 +53,15 @@ func run(image, program, dockerfile string) error {
 			return err
 		}
 	}
+	textFile := filepath.Join(dir, "program.txt")
+	if err := writeProgramText(imageFile, textFile); err != nil {
+		return err
+	}
 	return errors.Join(
-		trivy(imageFile, "--scanners", "vuln", "--severity", "HIGH,CRITICAL"),
-		trivy(imageFile, "--scanners", "secret", "--image-config-scanners", "secret"),
+		trivy("vulnerability", "image", imageFile, "--scanners", "vuln", "--severity", "HIGH,CRITICAL"),
+		trivy("secret", "image", imageFile, "--scanners", "secret", "--image-config-scanners", "secret"),
+		// Trivy skips programs, so it gets the text inside them as a normal file.
+		trivy("secret inside the program", "filesystem", textFile, "--scanners", "secret"),
 		checkContent(imageFile, baseFile, "cmd/"+program),
 	)
 }
@@ -82,9 +88,14 @@ func docker(args ...string) error {
 	return nil
 }
 
-// trivy scans an exported image. It updates its database when there is a newer
-// one, and keeps it in the user's cache folder.
-func trivy(imageFile string, options ...string) error {
+// trivySawProblem is the exit code of Trivy when it finds something. It uses 1
+// when it cannot run.
+const trivySawProblem = 3
+
+// trivy scans an exported image or a text file, and fails if it finds what it
+// looks for. It updates its database when there is a newer one, and keeps it in
+// the user's cache folder.
+func trivy(lookFor, kind, target string, options ...string) error {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return err
@@ -93,15 +104,25 @@ func trivy(imageFile string, options ...string) error {
 	if err := os.MkdirAll(cache, 0o755); err != nil {
 		return err
 	}
+	inside := "/scan/" + filepath.Base(target)
 	args := []string{
 		"run", "--rm", "--user", strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid()),
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-		"--volume", cache + ":/cache", "--volume", imageFile + ":/image.tar:ro",
-		trivyImage, "image", "--cache-dir", "/cache", "--no-progress", "--input", "/image.tar", "--exit-code", "1",
+		"--volume", cache + ":/cache", "--volume", target + ":" + inside + ":ro",
+		trivyImage, kind, "--cache-dir", "/cache", "--no-progress", "--exit-code", strconv.Itoa(trivySawProblem),
 	}
-	fmt.Printf("\nTrivy %v\n", options)
-	if err := docker(append(args, options...)...); err != nil {
-		return fmt.Errorf("Trivy %v found a problem or could not run: %w", options, err)
+	args = append(args, options...)
+	if kind == "image" {
+		args = append(args, "--input")
+	}
+	fmt.Printf("\nTrivy, looking for a %s\n", lookFor)
+	err = docker(append(args, inside)...)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == trivySawProblem {
+		return fmt.Errorf("Trivy found a %s", lookFor)
+	}
+	if err != nil {
+		return fmt.Errorf("Trivy could not look for a %s: %w", lookFor, err)
 	}
 	return nil
 }
