@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -340,6 +341,50 @@ func TestIntegrationFailedOutputIsRedelivered(t *testing.T) {
 	}
 	write(t, second, text(good, "one"))
 	expectBacklog(t, inputTopic, 0)
+}
+
+func TestIntegrationSeveralTopics(t *testing.T) {
+	t.Parallel()
+	inputTopic, outputTopic := names(t)
+	topics := []string{inputTopic + "-1", inputTopic + "-2"}
+	client := connect(t, broker.settings(t, broker.encrypted), testOptions(&logBuffer{}))
+	for _, topic := range topics {
+		publishEntries(t, client, topic, false, "written "+topic, "failed "+topic)
+	}
+	// The Pulsar client changes the names in the slice that it is given.
+	consumer := subscribe(t, client, slices.Clone(topics)...)
+	good, bad := produceTo(t, client, outputTopic), produceTo(t, client, outputTopic)
+	bad.close() // everything written to it fails
+
+	inputs := map[string]*Input{}
+	for range 4 {
+		input := receive(t, consumer)
+		inputs[string(input.Payload())] = input
+	}
+	for _, topic := range topics {
+		if inputs["written "+topic] == nil || inputs["failed "+topic] == nil {
+			t.Fatalf("not everything was received from %s", topic)
+		}
+		write(t, inputs["written "+topic], text(good, "one"))
+	}
+	for _, topic := range topics {
+		expectBacklog(t, topic, 1)
+		write(t, inputs["failed "+topic], text(bad, "one"))
+	}
+
+	again := map[string]*Input{}
+	for range topics {
+		input := receive(t, consumer)
+		again[string(input.Payload())] = input
+	}
+	for _, topic := range topics {
+		input := again["failed "+topic]
+		if input == nil {
+			t.Fatalf("the failed input of %s was not delivered again", topic)
+		}
+		write(t, input, text(good, "one"))
+		expectBacklog(t, topic, 0)
+	}
 }
 
 // One failed output can bring back more inputs than its own. Four inputs are

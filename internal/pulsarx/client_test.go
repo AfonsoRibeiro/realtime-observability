@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -208,13 +209,134 @@ func TestEveryServerIsVerifiedByItsOwnName(t *testing.T) {
 	eventually(t, 4*time.Second, "a connection to the second server", func() bool { return server.sawClient("client") })
 }
 
+// fakeClient creates fake consumers and producers, and records what was asked.
 type fakeClient struct {
 	pulsar.Client
 	probe func() error
+
+	consumer        fakeConsumer
+	producer        fakeProducer
+	consumerOptions pulsar.ConsumerOptions
+	producerOptions pulsar.ProducerOptions
 }
 
 func (f *fakeClient) TopicPartitions(string) ([]string, error) { return nil, f.probe() }
 func (f *fakeClient) Close()                                   {}
+
+func (f *fakeClient) Subscribe(options pulsar.ConsumerOptions) (pulsar.Consumer, error) {
+	f.consumerOptions = options
+	return struct {
+		*fakeConsumer
+		otherConsumerMethods
+	}{&f.consumer, otherConsumerMethods{}}, nil
+}
+
+func (f *fakeClient) CreateProducer(options pulsar.ProducerOptions) (pulsar.Producer, error) {
+	f.producerOptions = options
+	return struct {
+		*fakeProducer
+		otherProducerMethods
+	}{&f.producer, otherProducerMethods{}}, nil
+}
+
+// The methods that this package never calls. The fakes hide the others.
+type (
+	otherConsumerMethods struct{ pulsar.Consumer }
+	otherProducerMethods struct{ pulsar.Producer }
+)
+
+func newFakeClient() (*Client, *fakeClient) {
+	raw := &fakeClient{probe: func() error { return nil }}
+	options := testOptions(&logBuffer{})
+	return newClient(raw, options.Logger, options), raw
+}
+
+func TestConsumerOptionsReachTheClient(t *testing.T) {
+	t.Parallel()
+	for _, topics := range [][]string{{"one"}, {"one", "two", "three"}} {
+		client, raw := newFakeClient()
+		if _, err := client.Subscribe(ConsumerOptions{
+			Topics: topics, Subscription: "example", Type: pulsar.KeyShared,
+			InitialPosition: pulsar.SubscriptionPositionEarliest, RedeliveryDelay: 7 * time.Second,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := raw.consumerOptions
+		asked := got.Topics
+		if got.Topic != "" {
+			asked = append([]string{got.Topic}, asked...)
+		}
+		if !slices.Equal(asked, topics) {
+			t.Errorf("subscribed to %q, want %q", asked, topics)
+		}
+		if got.SubscriptionName != "example" || got.Type != pulsar.KeyShared ||
+			got.SubscriptionInitialPosition != pulsar.SubscriptionPositionEarliest || got.NackRedeliveryDelay != 7*time.Second {
+			t.Errorf("got other options: %+v", got)
+		}
+		if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestSendTimeoutReachesTheClient(t *testing.T) {
+	t.Parallel()
+	for given, want := range map[time.Duration]time.Duration{0: defaultSendTimeout, 7 * time.Second: 7 * time.Second} {
+		client, raw := newFakeClient()
+		producer, err := client.NewProducer(ProducerOptions{Topic: "example-topic", SendTimeout: given})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := raw.producerOptions; got.SendTimeout != want || got.Topic != "example-topic" {
+			t.Errorf("send timeout %v: got %v for topic %q, want %v", given, got.SendTimeout, got.Topic, want)
+		}
+		if producer.deadline != want+sendGrace {
+			t.Errorf("send timeout %v: our own deadline is %v", given, producer.deadline)
+		}
+		if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestShutdownClosesWhatTheClientCreated(t *testing.T) {
+	t.Parallel()
+	client, raw := newFakeClient()
+	raw.producer.onClose = func() { raw.consumer.record("close-producer") }
+	if _, err := client.Subscribe(ConsumerOptions{Topics: []string{"example-topic"}, Subscription: "example"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.NewProducer(ProducerOptions{Topic: "example-topic"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
+		t.Error(err)
+	}
+	if got := raw.consumer.history(); got != "close close-producer" {
+		t.Errorf("got %q, want both to be closed", got)
+	}
+}
+
+func TestNothingIsCreatedAfterShutdown(t *testing.T) {
+	t.Parallel()
+	client, raw := newFakeClient()
+	raw.producer.onClose = func() { raw.consumer.record("close-producer") }
+	if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := client.Subscribe(ConsumerOptions{Topics: []string{"example-topic"}, Subscription: "example"})
+	if consumer != nil || !errors.Is(err, ErrStopped) {
+		t.Errorf("got a consumer: %t, error %v", consumer != nil, err)
+	}
+	producer, err := client.NewProducer(ProducerOptions{Topic: "example-topic"})
+	if producer != nil || !errors.Is(err, ErrStopped) {
+		t.Errorf("got a producer: %t, error %v", producer != nil, err)
+	}
+	// Pulsar had already accepted them, so they must not stay open.
+	if got := raw.consumer.history(); got != "close close-producer" {
+		t.Errorf("got %q, want both to be closed", got)
+	}
+}
 
 func TestReady(t *testing.T) {
 	t.Parallel()

@@ -376,10 +376,25 @@ func TestShutdownReleasesABlockedWrite(t *testing.T) {
 	eventually(t, time.Second, "the write to start", input.used.Load)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if err := Shutdown(ctx, testCloseTimeout, f.client); err == nil {
-		t.Error("expected an unfinished message")
+	result := make(chan error, 1)
+	go func() { result <- Shutdown(ctx, testCloseTimeout, f.client) }()
+	// Much less than the closing limit and the deadline of the output, which
+	// would both end the wait too.
+	limit := time.After(time.Second)
+	select {
+	case <-returned:
+	case <-limit:
+		t.Fatal("the write was not released")
 	}
-	<-returned
+	select {
+	case err := <-result:
+		if err == nil || err.Error() != "pulsarx: 1 messages did not finish in time and will be delivered again" {
+			t.Errorf("got %v, want only the unfinished message", err)
+		}
+	case <-limit:
+		t.Fatal("the shutdown did not finish")
+	}
+	f.expectHistory(t, "close") // the input stays unacknowledged
 }
 
 // Closing has its own limit, which is added to the one for the messages.
