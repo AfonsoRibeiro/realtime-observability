@@ -46,6 +46,8 @@ type Producer struct {
 	// example, for messages it was still batching when the topic was terminated.
 	// An output without a result after this time counts as failed.
 	deadline time.Duration
+	// onClosed is called when the client has closed this producer by itself.
+	onClosed func(error)
 
 	closing context.Context
 	cancel  context.CancelFunc
@@ -73,6 +75,9 @@ func (c *Client) NewProducer(options ProducerOptions) (*Producer, error) {
 	}
 	producer := newProducer(raw, c.logger.With("topic", options.Topic), c.metrics.producer(options.Topic),
 		options.SendTimeout+sendGrace)
+	producer.onClosed = func(cause error) {
+		c.closedForGood(fmt.Sprintf("producer of topic %q", options.Topic), cause)
+	}
 
 	c.mu.Lock()
 	stopped := c.stopped
@@ -89,7 +94,7 @@ func (c *Client) NewProducer(options ProducerOptions) (*Producer, error) {
 }
 
 func newProducer(raw rawProducer, logger *slog.Logger, metrics producerMetrics, deadline time.Duration) *Producer {
-	p := &Producer{raw: raw, logger: logger, metrics: metrics, deadline: deadline}
+	p := &Producer{raw: raw, logger: logger, metrics: metrics, deadline: deadline, onClosed: func(error) {}}
 	p.closing, p.cancel = context.WithCancel(context.Background())
 	return p
 }
@@ -102,6 +107,9 @@ func (p *Producer) send(ctx context.Context, message *pulsar.ProducerMessage, do
 		if once.CompareAndSwap(false, true) {
 			if err != nil {
 				p.metrics.failed.Inc()
+				if closedByClient(err) {
+					p.onClosed(err)
+				}
 			} else {
 				p.metrics.written.Inc()
 			}
@@ -138,6 +146,31 @@ func (p *Producer) send(ctx context.Context, message *pulsar.ProducerMessage, do
 	p.raw.SendAsync(ctx, message, func(_ pulsar.MessageID, _ *pulsar.ProducerMessage, err error) {
 		timer.Stop()
 		report(err)
+	})
+}
+
+// closedByClient tells whether a producer that returned this error is closed for
+// good. The client then never connects it again.
+func closedByClient(err error) bool {
+	return errors.Is(err, pulsar.ErrProducerClosed) || errors.Is(err, pulsar.ErrTopicTerminated) ||
+		errors.Is(err, pulsar.ErrTopicNotfound) || errors.Is(err, pulsar.ErrProducerFenced)
+}
+
+// check notices that the client has closed the producer even if nothing is being
+// written. The client has no event for it. With a context that has already ended
+// it sends nothing, but it still answers first if the producer is closed.
+func (p *Producer) check() {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed {
+		return
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	p.raw.SendAsync(ended, &pulsar.ProducerMessage{}, func(_ pulsar.MessageID, _ *pulsar.ProducerMessage, err error) {
+		if closedByClient(err) {
+			p.onClosed(err)
+		}
 	})
 }
 

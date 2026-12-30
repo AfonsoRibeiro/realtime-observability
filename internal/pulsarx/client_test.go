@@ -1,6 +1,7 @@
 package pulsarx
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -386,6 +387,80 @@ func TestReady(t *testing.T) {
 	}
 	if !errors.Is(client.Ready(), ErrStopped) {
 		t.Error("ready after shutdown")
+	}
+}
+
+// The client can close a consumer or producer for good, and says so in different
+// ways: when asked about an idle producer, as the result of an output, and by
+// calling the consumer's listener.
+func TestClosedForGood(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("TopicNotFound")
+	for name, closeIt := range map[string]func(*Client, *fakeClient, *Producer){
+		"idle producer": func(client *Client, raw *fakeClient, _ *Producer) {
+			go raw.producer.answer(pulsar.ErrProducerClosed)
+			client.checkProducers()
+		},
+		"output": func(_ *Client, raw *fakeClient, producer *Producer) {
+			go raw.producer.answer(errors.Join(pulsar.ErrTopicTerminated, errors.New("details")))
+			producer.send(context.Background(), &pulsar.ProducerMessage{}, func(error) {})
+		},
+		"consumer": func(_ *Client, raw *fakeClient, _ *Producer) {
+			raw.consumerOptions.Interceptors.OnConsumerClose(nil, cause)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			logs := &logBuffer{}
+			options := testOptions(logs)
+			raw := &fakeClient{probe: func() error { return nil }}
+			// Not buffered, so an answer is always for the call that waits for it.
+			raw.producer.pending = make(chan sendCallback)
+			client := newClient(raw, options.Logger, options)
+			if _, err := client.Subscribe(ConsumerOptions{Topics: []string{exampleTopic}, Subscription: "example"}); err != nil {
+				t.Fatal(err)
+			}
+			producer, err := client.NewProducer(ProducerOptions{Topic: exampleTopic})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw.consumerOptions.Interceptors.OnConsumerClose(nil, nil) // closed by this program
+			if err := client.Ready(); err != nil {
+				t.Fatalf("not ready before: %v", err)
+			}
+			eventually(t, 5*time.Second, "the client to be closed", func() bool {
+				closeIt(client, raw, producer)
+				select {
+				case <-client.Closed():
+					return true
+				default:
+					return false
+				}
+			})
+			if err := client.Ready(); err == nil || !strings.Contains(err.Error(), "for good") {
+				t.Errorf("Ready returned %v", err)
+			}
+			if got := strings.Count(logs.String(), "only a restart can recover"); got != 1 {
+				t.Errorf("logged %d times:\n%s", got, logs.String())
+			}
+		})
+	}
+}
+
+func TestShutdownIsNotClosedForGood(t *testing.T) {
+	t.Parallel()
+	client, raw := newFakeClient()
+	if _, err := client.Subscribe(ConsumerOptions{Topics: []string{exampleTopic}, Subscription: "example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Shutdown(t.Context(), testCloseTimeout, client); err != nil {
+		t.Fatal(err)
+	}
+	raw.consumerOptions.Interceptors.OnConsumerClose(nil, errors.New("late"))
+	select {
+	case <-client.Closed():
+		t.Error("shutting down was reported as a problem")
+	default:
 	}
 }
 
