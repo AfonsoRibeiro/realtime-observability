@@ -165,10 +165,13 @@ func (p *Parser) fail(message pulsar.Message, filter, safeReason, fullReason str
 	if filter != "" {
 		attrs = append(attrs, "filter", filter)
 	}
-	if p.options.Errors == nil {
+	drop := func(why string) []pulsarx.Output {
 		p.metrics.failuresDropped.Inc()
-		p.failures.warn("a failed message was dropped, because there is no error topic", attrs...)
+		p.failures.warn("a failed message was dropped, because "+why, attrs...)
 		return nil
+	}
+	if p.options.Errors == nil {
+		return drop("there is no error topic")
 	}
 	p.failures.warn("a failed message goes to the error topic", attrs...)
 
@@ -184,9 +187,19 @@ func (p *Parser) fail(message pulsar.Message, filter, safeReason, fullReason str
 	if filter != "" {
 		properties[FilterProperty] = filter
 	}
+	withoutReason := maps.Clone(properties)
+	delete(withoutReason, ReasonProperty)
 	return []pulsarx.Output{{
 		Producer: p.options.Errors,
 		Message:  copyOf(message, message.Payload(), properties),
+		// The original can be almost as large as Pulsar accepts.
+		TooLarge: func() []pulsarx.Output {
+			return []pulsarx.Output{{
+				Producer: p.options.Errors,
+				Message:  copyOf(message, message.Payload(), withoutReason),
+				TooLarge: func() []pulsarx.Output { return drop("it is too large for the error topic") },
+			}}
+		},
 	}}
 }
 

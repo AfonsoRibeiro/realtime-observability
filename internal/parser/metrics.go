@@ -54,7 +54,7 @@ func newMetrics(registerer prometheus.Registerer, filters []*jq.Filter) *metrics
 		invalid: counter("pipeline_parser_invalid_messages_total",
 			"Messages that are not valid JSON.").WithLabelValues(),
 		failuresDropped: counter("pipeline_parser_failures_dropped_total",
-			"Failures, of a filter or because of invalid JSON, not kept anywhere because there is no error topic.").WithLabelValues(),
+			"Failures, of a filter or because of invalid JSON, not kept anywhere, because there is no error topic or the message is too large for it.").WithLabelValues(),
 		filters: map[string]filterMetrics{},
 	}
 	for _, filter := range filters {

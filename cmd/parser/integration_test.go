@@ -436,9 +436,12 @@ func TestIntegrationTooLargeResults(t *testing.T) {
 			if tt.errorTopic {
 				dropped = 0
 				failures := p.read(t, p.errors)
-				for _, original := range inputs[:2] {
+				originals := map[string]bool{string(inputs[0].Payload): true, string(inputs[1].Payload): true}
+				for range 2 {
 					m := next(t, failures)
-					if string(m.Payload()) != string(original.Payload) || m.Properties()["origin"] != "example" ||
+					original := originals[string(m.Payload())]
+					delete(originals, string(m.Payload()))
+					if !original || m.Properties()["origin"] != "example" ||
 						m.Properties()[parser.FilterProperty] != "big" || !strings.Contains(m.Properties()[parser.ReasonProperty], "larger than Pulsar accepts") {
 						t.Errorf("got %s with %v", m.Payload(), m.Properties())
 					}
@@ -453,6 +456,48 @@ func TestIntegrationTooLargeResults(t *testing.T) {
 			run.stop(t)
 		})
 	}
+}
+
+// The originals fit in Pulsar, but not with everything that is added to them.
+func TestIntegrationTooLargeErrorMessages(t *testing.T) {
+	t.Parallel()
+	p := newTestPulsar(t)
+	long := "refuses-" + strings.Repeat("x", 100)
+	original := func(kind string, size int) *pulsar.ProducerMessage {
+		start := `{"kind":"` + kind + `","text":"`
+		return &pulsar.ProducerMessage{
+			Payload: []byte(start + strings.Repeat("x", size-len(start)-2) + `"}`), Properties: map[string]string{"origin": "example"},
+		}
+	}
+	noReason, noRoom := original("no reason", sizeLimit-500), original("no room", sizeLimit-120)
+	p.publish(t, noReason, noRoom, payloads(`{"kind":"small"}`)[0])
+	run := p.start(t, map[string]string{long: `error("example" * 200)`, "kind": ".kind"}, "ERROR_TOPIC="+p.errors)
+
+	failures := p.read(t, p.errors)
+	first, second := next(t, failures), next(t, failures) // in any order
+	if len(first.Payload()) < len(second.Payload()) {
+		first, second = second, first
+	}
+	if m := first; string(m.Payload()) != string(noReason.Payload) || !maps.Equal(m.Properties(), map[string]string{"origin": "example", parser.FilterProperty: long}) {
+		t.Errorf("got %d bytes with %v", len(m.Payload()), m.Properties())
+	}
+	if m := second; string(m.Payload()) != `{"kind":"small"}` || m.Properties()[parser.ReasonProperty] == "" {
+		t.Errorf("got %d bytes with %v", len(m.Payload()), m.Properties())
+	}
+	results := p.read(t, p.output)
+	for range 3 {
+		next(t, results)
+	}
+	p.expectBacklog(t, 0)
+	run.expectMetrics(t,
+		`pipeline_messages_acknowledged_total{subscription="example-subscription"} 3`,
+		`pipeline_messages_redelivered_total{subscription="example-subscription"} 0`,
+		`pipeline_messages_written_total{topic="`+p.errors+`"} 2`,
+		`pipeline_parser_failures_dropped_total 1`)
+	if !strings.Contains(run.logs.String(), "was dropped, because it is too large for the error topic") {
+		t.Error("the dropped failure was not logged")
+	}
+	run.stop(t)
 }
 
 func numbers(from, to int) []*pulsar.ProducerMessage {

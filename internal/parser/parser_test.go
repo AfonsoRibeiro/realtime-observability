@@ -202,6 +202,27 @@ func TestTooLargeResultsAreOneFailureOfTheFilter(t *testing.T) {
 	}
 }
 
+func TestErrorMessagesThatAreTooLarge(t *testing.T) {
+	t.Parallel()
+	p, logs := newTestParser(t, errorTopic, `error("example")`)
+	first := p.parse(fakeMessage{payload: `{}`, properties: map[string]string{"origin": "example", ReasonProperty: "old"}})
+	second := first[0].TooLarge()
+	if len(second) != 1 || second[0].Producer != errorTopic || string(second[0].Message.Payload) != `{}` ||
+		!maps.Equal(second[0].Message.Properties, map[string]string{"origin": "example", FilterProperty: "a"}) {
+		t.Fatalf("got %+v", second)
+	}
+	expect(t, "dropped", p.metrics.failuresDropped, 0)
+	if third := second[0].TooLarge(); len(third) != 0 {
+		t.Errorf("got %+v", third)
+	}
+	expect(t, "dropped", p.metrics.failuresDropped, 1)
+	expect(t, "errors of a", p.metrics.filters["a"].errors, 1)
+	checkLogs(t, logs, 2)
+	if !strings.Contains(logs.String(), "too large for the error topic") {
+		t.Errorf("logged:\n%s", logs)
+	}
+}
+
 func TestInvalidJSON(t *testing.T) {
 	t.Parallel()
 	payload := `{"text":` + content

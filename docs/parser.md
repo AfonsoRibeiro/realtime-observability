@@ -65,9 +65,11 @@ A failure would happen again on every try, so failed messages are never retried.
 
 A message in the error topic has the same content, key, properties and event time, plus:
 
+If that is larger than Pulsar accepts, because the original is almost too large by itself, it is written without the reason. If it still does not fit, it is dropped, counted and logged as if there were no error topic.
+
 | Property | Meaning |
 |---|---|
-| `parser-error-reason` | What went wrong, up to 1000 bytes. It can contain parts of the message. |
+| `parser-error-reason` | What went wrong, up to 1000 bytes. It can contain parts of the message. Missing if there was no room for it. |
 | `parser-error-filter` | The filter that failed. Missing if the message is not valid JSON. |
 
 Each failure is logged with the topic, message ID, filter and a reason. The logs never contain message content, so their reason is shorter than the one in the error topic. At most 100 failures are logged every 10 seconds, followed by how many were left out. The metrics count all of them.
@@ -124,7 +126,7 @@ Served on `/metrics`. The labels are only names from the settings, filter names 
 | `pipeline_messages_failed_total` | `topic` | Messages that could not be written, including those too large for Pulsar |
 | `pipeline_parser_message_duration_seconds` | none | Histogram of the time to parse a message with every filter, without writing the results |
 | `pipeline_parser_invalid_messages_total` | none | Messages that are not valid JSON |
-| `pipeline_parser_failures_dropped_total` | none | Failures dropped because there is no error topic. A message counts once for each filter that failed. |
+| `pipeline_parser_failures_dropped_total` | none | Failures dropped because there is no error topic, or because the message is too large for it. A message counts once for each filter that failed. |
 | `pipeline_parser_filter_results_total` | `filter` | Results of each filter, including any that were too large to write |
 | `pipeline_parser_filter_no_output_total` | `filter` | Messages a filter was not interested in |
 | `pipeline_parser_filter_failures_total` | `filter`, `reason` | Messages a filter failed on. The reason is `error`, `timeout`, `limit` for too many results or too much data, or `too_large` for a result larger than Pulsar accepts. |
