@@ -89,4 +89,6 @@ The tests need Docker, Make, Go 1.21 or later, which downloads the exact version
 | `make test-unit` | Unit tests, with the race detector |
 | `make test-integration` | Tests against a real Pulsar in Docker, with certificates generated during the test |
 
+`make test-image` is separate, because it builds images and downloads the vulnerability database of Trivy. See [container images](docs/deployment.md#container-images).
+
 `make test-integration PULSAR_VERSION=x.y.z` tests with another version of Pulsar.
