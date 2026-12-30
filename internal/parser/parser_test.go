@@ -26,16 +26,23 @@ var eventTime = time.UnixMilli(1_700_000_000_123)
 
 type fakeMessage struct {
 	pulsar.Message
-	payload string
+	payload    string
+	properties map[string]string // instead of the usual ones
 }
 
-func (m fakeMessage) Payload() []byte               { return []byte(m.payload) }
-func (m fakeMessage) Topic() string                 { return "persistent://example/tests/input" }
-func (m fakeMessage) ID() pulsar.MessageID          { return pulsar.NewMessageID(12, 34, -1, -1) }
-func (m fakeMessage) Key() string                   { return "key-" + content }
-func (m fakeMessage) OrderingKey() string           { return "ordering-key" }
-func (m fakeMessage) Properties() map[string]string { return map[string]string{"origin": content} }
-func (m fakeMessage) EventTime() time.Time          { return eventTime }
+func (m fakeMessage) Payload() []byte      { return []byte(m.payload) }
+func (m fakeMessage) Topic() string        { return "persistent://example/tests/input" }
+func (m fakeMessage) ID() pulsar.MessageID { return pulsar.NewMessageID(12, 34, -1, -1) }
+func (m fakeMessage) Key() string          { return "key-" + content }
+func (m fakeMessage) OrderingKey() string  { return "ordering-key" }
+func (m fakeMessage) EventTime() time.Time { return eventTime }
+
+func (m fakeMessage) Properties() map[string]string {
+	if m.properties != nil {
+		return m.properties
+	}
+	return map[string]string{"origin": content}
+}
 
 type logBuffer struct {
 	mu  sync.Mutex
@@ -184,6 +191,30 @@ func TestInvalidJSON(t *testing.T) {
 	}
 	expect(t, "invalid", p.metrics.invalid, 1)
 	checkLogs(t, logs, 1)
+}
+
+// A message read from an error topic already has the properties of its earlier
+// failure.
+func TestPropertiesOfAnEarlierFailureAreReplaced(t *testing.T) {
+	t.Parallel()
+	p, _ := newTestParser(t, errorTopic, `error("new")`)
+	for _, tt := range []struct{ payload, filter, reason string }{
+		{`{}`, "a", "error: new"}, {`{`, "", "invalid JSON"},
+	} {
+		earlier := map[string]string{"origin": "example", ReasonProperty: "old", FilterProperty: "old"}
+		_, failed := split(p.parse(fakeMessage{payload: tt.payload, properties: earlier}))
+		if len(failed) != 1 {
+			t.Fatalf("%s: got %d error messages", tt.payload, len(failed))
+		}
+		got := failed[0].Properties
+		filter, found := got[FilterProperty]
+		if filter != tt.filter || found != (tt.filter != "") || !strings.Contains(got[ReasonProperty], tt.reason) || got["origin"] != "example" {
+			t.Errorf("%s: got properties %v", tt.payload, got)
+		}
+		if earlier[FilterProperty] != "old" {
+			t.Error("the properties of the input changed")
+		}
+	}
 }
 
 func TestFailuresAreDroppedWithoutAnErrorTopic(t *testing.T) {
