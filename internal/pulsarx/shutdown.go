@@ -44,6 +44,11 @@ func Shutdown(ctx context.Context, closeTimeout time.Duration, clients ...*Clien
 		problems = append(problems, fmt.Errorf("pulsarx: %d messages did not finish in time and will be delivered again", unfinished))
 	}
 
+	// Closing a consumer can block. A Write waiting for space in a queue must not
+	// wait for that too.
+	for _, p := range producers {
+		p.cancel()
+	}
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)

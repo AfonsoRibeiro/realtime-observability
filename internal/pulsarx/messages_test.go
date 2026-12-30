@@ -24,8 +24,9 @@ type fakeMessage struct {
 
 // fakeConsumer records what happened to each message, in order.
 type fakeConsumer struct {
-	queue  chan pulsar.Message
-	ackErr error
+	queue   chan pulsar.Message
+	ackErr  error
+	onClose func()
 
 	mu     sync.Mutex
 	events []string
@@ -58,7 +59,13 @@ func (f *fakeConsumer) Ack(m pulsar.Message) error {
 }
 
 func (f *fakeConsumer) Nack(m pulsar.Message) { f.record("nack:" + m.(fakeMessage).name) }
-func (f *fakeConsumer) Close()                { f.record("close") }
+
+func (f *fakeConsumer) Close() {
+	f.record("close")
+	if f.onClose != nil {
+		f.onClose()
+	}
+}
 
 type sendCallback = func(pulsar.MessageID, *pulsar.ProducerMessage, error)
 
@@ -393,6 +400,49 @@ func TestShutdownReleasesABlockedWrite(t *testing.T) {
 		}
 	case <-limit:
 		t.Fatal("the shutdown did not finish")
+	}
+	f.expectHistory(t, "close") // the input stays unacknowledged
+}
+
+// The consumers are closed first, and closing them blocks when Pulsar does not
+// answer. A blocked Write must not have to wait for that.
+func TestShutdownReleasesABlockedWriteWhenClosingAConsumerBlocks(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	release := make(chan struct{})
+	defer close(release)
+	f.rawConsumer.onClose = func() { <-release }
+	f.rawProducer.pending = make(chan sendCallback) // always full
+	input := f.receive(t, "a")
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		Write(context.Background(), []*Input{input}, f.outputs(1)...)
+	}()
+	eventually(t, time.Second, "the write to start", input.used.Load)
+
+	const messages, closing = 100 * time.Millisecond, 2 * time.Second
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), messages)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- Shutdown(ctx, closing, f.client) }()
+	select {
+	case <-returned:
+		if took := time.Since(start); took < messages {
+			t.Errorf("the write was released after %v, before its time to finish ended", took)
+		}
+	case <-time.After(messages + time.Second): // well before the closing limit
+		t.Fatal("the write was not released while closing the consumer blocked")
+	}
+	err := <-result
+	for _, want := range []string{"1 messages did not finish", "did not answer"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("got %v, want %q", err, want)
+		}
+	}
+	if took := time.Since(start); took < messages+closing || took > messages+closing+time.Second {
+		t.Errorf("took %v, want about %v", took, messages+closing)
 	}
 	f.expectHistory(t, "close") // the input stays unacknowledged
 }
