@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -21,8 +22,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/AfonsoRibeiro/realtime-observability/internal/config"
+	"github.com/AfonsoRibeiro/realtime-observability/internal/pulsartest"
 	"github.com/AfonsoRibeiro/realtime-observability/internal/telemetry"
 )
+
+// broker is one real Pulsar, shared by all the tests of this package.
+var broker *pulsartest.Broker
+
+func TestMain(m *testing.M) { os.Exit(pulsartest.Main(m, &broker)) }
 
 const testSubscription = "example-subscription"
 
@@ -140,23 +147,23 @@ func write(t *testing.T, input *Input, outputs ...Output) {
 
 func expectBacklog(t *testing.T, topic string, want int) {
 	t.Helper()
-	eventually(t, 10*time.Second, fmt.Sprintf("backlog of %s to be %d", topic, want), func() bool {
-		return broker.backlog(t, topic, testSubscription) == want
+	pulsartest.Eventually(t, 10*time.Second, fmt.Sprintf("backlog of %s to be %d", topic, want), func() bool {
+		return broker.Backlog(t, topic, testSubscription) == want
 	})
 }
 
 // names returns topics that only this test uses.
 func names(t *testing.T) (input, output string) {
 	base := strings.ReplaceAll(strings.ToLower(t.Name()), "/", "-")
-	return topicPrefix + base + "-input", topicPrefix + base + "-output"
+	return pulsartest.TopicPrefix + base + "-input", pulsartest.TopicPrefix + base + "-output"
 }
 
 func TestIntegrationMessagesOverMutualTLS(t *testing.T) {
 	t.Parallel()
 	inputTopic, outputTopic := names(t)
-	logs := &logBuffer{}
+	logs := &pulsartest.LogBuffer{}
 	options := testOptions(logs)
-	settings := broker.settings(t, broker.encrypted)
+	settings := broker.Settings(t, broker.Encrypted)
 	source := connect(t, settings, options)
 	settings.Name = config.Dest
 	dest := connect(t, settings, options)
@@ -174,7 +181,7 @@ func TestIntegrationMessagesOverMutualTLS(t *testing.T) {
 	if len(inputs) != 4 {
 		t.Fatalf("got %d different inputs", len(inputs))
 	}
-	if got := broker.backlog(t, inputTopic, testSubscription); got == 0 {
+	if got := broker.Backlog(t, inputTopic, testSubscription); got == 0 {
 		t.Error("inputs were acknowledged before being handled")
 	}
 	write(t, inputs["several"], text(producer, "one"), text(producer, "two"), text(producer, "three"))
@@ -213,7 +220,7 @@ func TestIntegrationMessagesOverMutualTLS(t *testing.T) {
 
 func TestIntegrationRefusedConnections(t *testing.T) {
 	t.Parallel()
-	wrongCA := newAuthority("wrong CA")
+	wrongCA := pulsartest.NewAuthority("wrong CA")
 	tests := []struct {
 		name    string
 		change  func(*testing.T, *config.Connection)
@@ -225,24 +232,24 @@ func TestIntegrationRefusedConnections(t *testing.T) {
 			c.TLSCertFile, c.TLSKeyFile, c.AllowInsecure = "", "", true
 		}, "remote error: tls: "},
 		{"client certificate from the wrong CA", func(t *testing.T, c *config.Connection) {
-			replaceFiles(t, *c, wrongCA.issue("client"), broker.ca)
+			pulsartest.ReplaceFiles(t, *c, wrongCA.Issue("client"), broker.CA)
 		}, "remote error: tls: "},
 		{"server certificate from an unknown CA", func(t *testing.T, c *config.Connection) {
-			replaceFiles(t, *c, broker.ca.issue("client"), wrongCA)
+			pulsartest.ReplaceFiles(t, *c, broker.CA.Issue("client"), wrongCA)
 		}, "certificate signed by unknown authority"},
 		{"server with the wrong hostname", func(_ *testing.T, c *config.Connection) {
-			c.PulsarURL = "pulsar+ssl://127.0.0.1:" + broker.encrypted.port
+			c.PulsarURL = "pulsar+ssl://127.0.0.1:" + broker.Encrypted.Port
 		}, "cannot validate certificate for 127.0.0.1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			settings, logs := broker.settings(t, broker.encrypted), &logBuffer{}
+			settings, logs := broker.Settings(t, broker.Encrypted), &pulsartest.LogBuffer{}
 			tt.change(t, &settings)
 			options := testOptions(logs)
 			options.OperationTimeout = 2 * time.Second
 			client := connect(t, settings, options)
-			_, err := client.Subscribe(ConsumerOptions{Topics: []string{topicPrefix + "refused"}, Subscription: testSubscription})
+			_, err := client.Subscribe(ConsumerOptions{Topics: []string{pulsartest.TopicPrefix + "refused"}, Subscription: testSubscription})
 			if err == nil {
 				t.Fatal("the connection was accepted")
 			}
@@ -259,17 +266,17 @@ func TestIntegrationRefusedConnections(t *testing.T) {
 func TestIntegrationInsecureConnections(t *testing.T) {
 	t.Parallel()
 	for name, settings := range map[string]config.Connection{
-		"unencrypted": {Name: config.Source, PulsarURL: "pulsar://localhost:" + broker.plain.port},
+		"unencrypted": {Name: config.Source, PulsarURL: "pulsar://localhost:" + broker.Plain.Port},
 		"unverified": func() config.Connection {
-			settings := broker.settings(t, broker.encrypted)
-			settings.PulsarURL = "pulsar+ssl://127.0.0.1:" + broker.encrypted.port
+			settings := broker.Settings(t, broker.Encrypted)
+			settings.PulsarURL = "pulsar+ssl://127.0.0.1:" + broker.Encrypted.Port
 			return settings
 		}(),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			topic, _ := names(t)
-			options := testOptions(&logBuffer{})
+			options := testOptions(&pulsartest.LogBuffer{})
 			options.OperationTimeout = 2 * time.Second
 			client, err := Connect(settings, options)
 			if err == nil {
@@ -281,7 +288,7 @@ func TestIntegrationInsecureConnections(t *testing.T) {
 			}
 
 			settings.AllowInsecure = true
-			client = connect(t, settings, testOptions(&logBuffer{}))
+			client = connect(t, settings, testOptions(&pulsartest.LogBuffer{}))
 			publish(t, client, topic, "hello")
 			if input := receive(t, subscribe(t, client, topic)); string(input.Payload()) != "hello" {
 				t.Errorf("got %q", input.Payload())
@@ -293,16 +300,16 @@ func TestIntegrationInsecureConnections(t *testing.T) {
 func TestIntegrationRenewedCertificate(t *testing.T) {
 	t.Parallel()
 	topic, _ := names(t)
-	settings := broker.settings(t, broker.encrypted)
-	replaceFiles(t, settings, newAuthority("wrong CA").issue("client"), broker.ca)
-	options := testOptions(&logBuffer{})
+	settings := broker.Settings(t, broker.Encrypted)
+	pulsartest.ReplaceFiles(t, settings, pulsartest.NewAuthority("wrong CA").Issue("client"), broker.CA)
+	options := testOptions(&pulsartest.LogBuffer{})
 	options.OperationTimeout = 2 * time.Second
 	client := connect(t, settings, options)
 	if _, err := client.Subscribe(ConsumerOptions{Topics: []string{topic}, Subscription: testSubscription}); err == nil {
 		t.Fatal("the first certificate should be refused")
 	}
 	// The same client connects once the files are replaced.
-	replaceFiles(t, settings, broker.ca.issue("client"), broker.ca)
+	pulsartest.ReplaceFiles(t, settings, broker.CA.Issue("client"), broker.CA)
 	publish(t, client, topic, "hello")
 	if input := receive(t, subscribe(t, client, topic)); string(input.Payload()) != "hello" {
 		t.Errorf("got %q", input.Payload())
@@ -312,18 +319,18 @@ func TestIntegrationRenewedCertificate(t *testing.T) {
 func TestIntegrationFailedOutputIsRedelivered(t *testing.T) {
 	t.Parallel()
 	inputTopic, outputTopic := names(t)
-	logs := &logBuffer{}
-	client := connect(t, broker.settings(t, broker.encrypted), testOptions(logs))
+	logs := &pulsartest.LogBuffer{}
+	client := connect(t, broker.Settings(t, broker.Encrypted), testOptions(logs))
 	publish(t, client, inputTopic, "hello")
 	consumer := subscribe(t, client, inputTopic)
 	good := produceTo(t, client, outputTopic)
 	bad := produceTo(t, client, outputTopic+"-refused")
-	broker.terminate(t, outputTopic+"-refused")
+	broker.Terminate(t, outputTopic+"-refused")
 	// Pulsar's client (v0.21.0) has a data race between closing the producer of a
 	// terminated topic and sending to it, which the race detector would report
 	// here. TestUnansweredOutputFails and TestProducerClosedByTheClientWhileSending
 	// cover what happens to our messages in that moment.
-	eventually(t, 10*time.Second, "the client to notice", func() bool {
+	pulsartest.Eventually(t, 10*time.Second, "the client to notice", func() bool {
 		return strings.Contains(logs.String(), "Closing producer")
 	})
 
@@ -333,7 +340,7 @@ func TestIntegrationFailedOutputIsRedelivered(t *testing.T) {
 	if string(second.Payload()) != "hello" || second.RedeliveryCount() == 0 {
 		t.Errorf("got %q, delivered again %d times", second.Payload(), second.RedeliveryCount())
 	}
-	if got := broker.backlog(t, inputTopic, testSubscription); got != 1 {
+	if got := broker.Backlog(t, inputTopic, testSubscription); got != 1 {
 		t.Errorf("backlog is %d: the failed input was acknowledged", got)
 	}
 	if n := testutil.ToFloat64(consumer.metrics.acknowledged); n != 0 {
@@ -343,11 +350,36 @@ func TestIntegrationFailedOutputIsRedelivered(t *testing.T) {
 	expectBacklog(t, inputTopic, 0)
 }
 
+// The client closes the producer of a terminated topic for good. That must be
+// noticed even if nothing is being written.
+func TestIntegrationTerminatedTopicIsNoticedWhenIdle(t *testing.T) {
+	t.Parallel()
+	_, outputTopic := names(t)
+	options := testOptions(&pulsartest.LogBuffer{})
+	options.ProbeInterval = 200 * time.Millisecond
+	client := connect(t, broker.Settings(t, broker.Encrypted), options)
+	produceTo(t, client, outputTopic+"-good")
+	produceTo(t, client, outputTopic)
+	time.Sleep(3 * options.ProbeInterval) // several checks of open producers
+	if err := client.Ready(); err != nil {
+		t.Fatalf("not ready before: %v", err)
+	}
+	broker.Terminate(t, outputTopic)
+	select {
+	case <-client.Closed():
+	case <-time.After(15 * time.Second):
+		t.Fatal("not noticed")
+	}
+	if err := client.Ready(); !errors.Is(err, pulsar.ErrProducerClosed) || !strings.Contains(err.Error(), outputTopic) {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestIntegrationSeveralTopics(t *testing.T) {
 	t.Parallel()
 	inputTopic, outputTopic := names(t)
 	topics := []string{inputTopic + "-1", inputTopic + "-2"}
-	client := connect(t, broker.settings(t, broker.encrypted), testOptions(&logBuffer{}))
+	client := connect(t, broker.Settings(t, broker.Encrypted), testOptions(&pulsartest.LogBuffer{}))
 	for _, topic := range topics {
 		publishEntries(t, client, topic, false, "written "+topic, "failed "+topic)
 	}
@@ -413,7 +445,7 @@ func TestIntegrationWhichInputsAreDeliveredAgain(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			inputTopic, outputTopic := names(t)
-			client := connect(t, broker.settings(t, broker.encrypted), testOptions(&logBuffer{}))
+			client := connect(t, broker.Settings(t, broker.Encrypted), testOptions(&pulsartest.LogBuffer{}))
 			publishEntries(t, client, inputTopic, tt.oneBatch, all...)
 			consumer := subscribeAs(t, client, tt.kind, inputTopic)
 			good, bad := produceTo(t, client, outputTopic), produceTo(t, client, outputTopic)
@@ -428,7 +460,7 @@ func TestIntegrationWhichInputsAreDeliveredAgain(t *testing.T) {
 			if err := inputs["dropped"].Drop(); err != nil {
 				t.Fatal(err)
 			}
-			eventually(t, 10*time.Second, "two acknowledged inputs", func() bool {
+			pulsartest.Eventually(t, 10*time.Second, "two acknowledged inputs", func() bool {
 				return testutil.ToFloat64(consumer.metrics.acknowledged) == 2
 			})
 			if !tt.oneBatch {
@@ -469,12 +501,12 @@ func TestIntegrationWhichInputsAreDeliveredAgain(t *testing.T) {
 func TestIntegrationOutage(t *testing.T) {
 	t.Parallel()
 	inputTopic, outputTopic := names(t)
-	options := testOptions(&logBuffer{})
+	options := testOptions(&pulsartest.LogBuffer{})
 	options.OperationTimeout = 2 * time.Second
 	options.ProbeInterval = 200 * time.Millisecond
 	registry := telemetry.NewRegistry()
 	options.Metrics = NewMetrics(registry)
-	client := connect(t, broker.settings(t, broker.cuttable), options)
+	client := connect(t, broker.Settings(t, broker.Cuttable), options)
 
 	port, off := 0, false
 	server := telemetry.NewServer(&telemetry.Settings{HTTPPort: &port, ProfilingEnabled: &off, ProfilingPort: &port},
@@ -507,23 +539,23 @@ func TestIntegrationOutage(t *testing.T) {
 		t.Errorf("/readyz while connected: %d", got)
 	}
 
-	broker.cuttable.setCut(true)
+	broker.Cuttable.SetCut(true)
 	write(t, input, text(producer, "one"))
-	eventually(t, 15*time.Second, "/readyz to report the outage", func() bool { return status("/readyz") == 503 })
+	pulsartest.Eventually(t, 15*time.Second, "/readyz to report the outage", func() bool { return status("/readyz") == 503 })
 	if got := status("/healthz"); got != 200 {
 		t.Errorf("/healthz during the outage: %d", got)
 	}
-	eventually(t, 15*time.Second, "the output to fail", func() bool {
+	pulsartest.Eventually(t, 15*time.Second, "the output to fail", func() bool {
 		return testutil.ToFloat64(producer.metrics.failed) == 1
 	})
-	if got := broker.backlog(t, inputTopic, testSubscription); got != 1 {
+	if got := broker.Backlog(t, inputTopic, testSubscription); got != 1 {
 		t.Errorf("backlog is %d: the input was lost", got)
 	}
 
-	broker.cuttable.setCut(false)
+	broker.Cuttable.SetCut(false)
 	write(t, receive(t, consumer), text(producer, "one"))
 	expectBacklog(t, inputTopic, 0)
-	eventually(t, 15*time.Second, "/readyz to recover", func() bool { return status("/readyz") == 200 })
+	pulsartest.Eventually(t, 15*time.Second, "/readyz to recover", func() bool { return status("/readyz") == 200 })
 	if _, body := get("/metrics"); !strings.Contains(body, `pipeline_messages_failed_total{topic="`+outputTopic+`"} 1`) {
 		t.Error("/metrics does not show the failed output")
 	}
@@ -532,8 +564,8 @@ func TestIntegrationOutage(t *testing.T) {
 func TestIntegrationShutdownLosesNothing(t *testing.T) {
 	t.Parallel()
 	inputTopic, outputTopic := names(t)
-	settings := broker.settings(t, broker.encrypted)
-	setup := connect(t, settings, testOptions(&logBuffer{}))
+	settings := broker.Settings(t, broker.Encrypted)
+	setup := connect(t, settings, testOptions(&pulsartest.LogBuffer{}))
 	const total = 1000
 	payloads := make([]string, total)
 	for i := range payloads {
@@ -544,7 +576,7 @@ func TestIntegrationShutdownLosesNothing(t *testing.T) {
 
 	// The first program copies messages, never finishes one in ten, and is
 	// stopped in the middle of its work.
-	first := connect(t, settings, testOptions(&logBuffer{}))
+	first := connect(t, settings, testOptions(&pulsartest.LogBuffer{}))
 	consumer, producer := subscribe(t, first, inputTopic), produceTo(t, first, outputTopic)
 	var handled atomic.Int64
 	stopped := make(chan struct{})
@@ -566,7 +598,7 @@ func TestIntegrationShutdownLosesNothing(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	eventually(t, 10*time.Second, "some messages", func() bool { return handled.Load() > total/4 })
+	pulsartest.Eventually(t, 10*time.Second, "some messages", func() bool { return handled.Load() > total/4 })
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 	if err := Shutdown(ctx, testCloseTimeout, first); err == nil || !strings.Contains(err.Error(), "did not finish") {
@@ -578,7 +610,7 @@ func TestIntegrationShutdownLosesNothing(t *testing.T) {
 	}
 
 	// The second program finishes the work.
-	second := connect(t, settings, testOptions(&logBuffer{}))
+	second := connect(t, settings, testOptions(&pulsartest.LogBuffer{}))
 	consumer, producer = subscribe(t, second, inputTopic), produceTo(t, second, outputTopic)
 	go func() {
 		for {
@@ -609,7 +641,7 @@ func TestIntegrationShutdownLosesNothing(t *testing.T) {
 func TestIntegrationSubscriptionTypeIsChosenByTheCaller(t *testing.T) {
 	t.Parallel()
 	topic, _ := names(t)
-	client := connect(t, broker.settings(t, broker.encrypted), testOptions(&logBuffer{}))
+	client := connect(t, broker.Settings(t, broker.Encrypted), testOptions(&pulsartest.LogBuffer{}))
 	attempt := func(name string, kind pulsar.SubscriptionType) error {
 		_, err := client.Subscribe(ConsumerOptions{Topics: []string{topic}, Subscription: name, Type: kind})
 		return err

@@ -12,6 +12,8 @@ import (
 	"github.com/apache/pulsar-client-go/pulsar"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/AfonsoRibeiro/realtime-observability/internal/pulsartest"
 )
 
 // testCloseTimeout is long enough never to be reached, unless a test wants it to.
@@ -294,7 +296,7 @@ func TestUnansweredOutputFails(t *testing.T) {
 	f := newFixture()
 	f.producer.deadline = 20 * time.Millisecond
 	f.write(t, []*Input{f.receive(t, "a")}, 1)
-	eventually(t, time.Second, "the redelivery", func() bool { return f.rawConsumer.history() == "nack:a" })
+	pulsartest.Eventually(t, time.Second, "the redelivery", func() bool { return f.rawConsumer.history() == "nack:a" })
 	f.rawProducer.answer(nil) // too late to count
 	f.expectHistory(t, "nack:a")
 	f.expectMetrics(t, 1, 0, 1, 0, 0, 1, 0)
@@ -380,7 +382,7 @@ func TestShutdownReleasesABlockedWrite(t *testing.T) {
 		defer close(returned)
 		Write(context.Background(), []*Input{input}, f.outputs(1)...)
 	}()
-	eventually(t, time.Second, "the write to start", input.used.Load)
+	pulsartest.Eventually(t, time.Second, "the write to start", input.used.Load)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	result := make(chan error, 1)
@@ -419,7 +421,7 @@ func TestShutdownReleasesABlockedWriteWhenClosingAConsumerBlocks(t *testing.T) {
 		defer close(returned)
 		Write(context.Background(), []*Input{input}, f.outputs(1)...)
 	}()
-	eventually(t, time.Second, "the write to start", input.used.Load)
+	pulsartest.Eventually(t, time.Second, "the write to start", input.used.Load)
 
 	const messages, closing = 100 * time.Millisecond, 2 * time.Second
 	start := time.Now()
@@ -515,7 +517,7 @@ func TestNothingIsLostUnderLoad(t *testing.T) {
 			}
 		})
 	}
-	eventually(t, 5*time.Second, "some messages", func() bool { return len(f.rawConsumer.queue) < total/2 })
+	pulsartest.Eventually(t, 5*time.Second, "some messages", func() bool { return len(f.rawConsumer.queue) < total/2 })
 	if err := Shutdown(t.Context(), testCloseTimeout, f.client); err != nil {
 		t.Error(err)
 	}
