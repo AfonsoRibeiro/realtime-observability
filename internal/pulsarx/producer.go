@@ -5,12 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
 )
+
+const (
+	defaultSendTimeout = 30 * time.Second
+	// How much longer to wait for the client to report its own timeout.
+	sendGrace = time.Second
+)
+
+var errNoAnswer = errors.New("pulsarx: the output was not confirmed in time")
 
 // ProducerOptions describes where outputs are written.
 type ProducerOptions struct {
@@ -31,6 +41,10 @@ type Producer struct {
 	raw     rawProducer
 	logger  *slog.Logger
 	metrics producerMetrics
+	// The client sometimes never reports a result, not even a timeout: for
+	// example, for messages it was still batching when the topic was terminated.
+	// An output without a result after this time counts as failed.
+	deadline time.Duration
 
 	closing context.Context
 	cancel  context.CancelFunc
@@ -48,11 +62,15 @@ func (c *Client) NewProducer(options ProducerOptions) (*Producer, error) {
 	if options.SendTimeout < 0 {
 		return nil, errors.New("pulsarx: a producer needs a send timeout, or failures would never be noticed")
 	}
+	if options.SendTimeout == 0 {
+		options.SendTimeout = defaultSendTimeout
+	}
 	raw, err := c.raw.CreateProducer(pulsar.ProducerOptions{Topic: options.Topic, SendTimeout: options.SendTimeout})
 	if err != nil {
 		return nil, fmt.Errorf("create producer for %q: %w", options.Topic, err)
 	}
-	producer := newProducer(raw, c.logger.With("topic", options.Topic), c.metrics.producer(options.Topic))
+	producer := newProducer(raw, c.logger.With("topic", options.Topic), c.metrics.producer(options.Topic),
+		options.SendTimeout+sendGrace)
 
 	c.mu.Lock()
 	stopped := c.stopped
@@ -68,14 +86,14 @@ func (c *Client) NewProducer(options ProducerOptions) (*Producer, error) {
 	return producer, nil
 }
 
-func newProducer(raw rawProducer, logger *slog.Logger, metrics producerMetrics) *Producer {
-	p := &Producer{raw: raw, logger: logger, metrics: metrics}
+func newProducer(raw rawProducer, logger *slog.Logger, metrics producerMetrics, deadline time.Duration) *Producer {
+	p := &Producer{raw: raw, logger: logger, metrics: metrics, deadline: deadline}
 	p.closing, p.cancel = context.WithCancel(context.Background())
 	return p
 }
 
-// send calls done exactly once, unless the producer is closed before Pulsar
-// answers, in which case it may never be called.
+// send calls done exactly once: with the result, or with an error when there is
+// none before the deadline.
 func (p *Producer) send(ctx context.Context, message *pulsar.ProducerMessage, done func(error)) {
 	var once atomic.Bool
 	report := func(err error) {
@@ -99,7 +117,26 @@ func (p *Producer) send(ctx context.Context, message *pulsar.ProducerMessage, do
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(p.closing, cancel)()
-	p.raw.SendAsync(ctx, message, func(_ pulsar.MessageID, _ *pulsar.ProducerMessage, err error) { report(err) })
+	timer := time.AfterFunc(p.deadline, func() {
+		report(errNoAnswer)
+		cancel()
+	})
+	defer func() {
+		// The client can also close a producer by itself, for example when the
+		// topic is terminated, and panics if a message is sent at that moment.
+		if problem := recover(); problem != nil {
+			err, ok := problem.(runtime.Error)
+			if !ok || !strings.Contains(err.Error(), "send on closed channel") {
+				panic(problem)
+			}
+			timer.Stop()
+			report(pulsar.ErrProducerClosed)
+		}
+	}()
+	p.raw.SendAsync(ctx, message, func(_ pulsar.MessageID, _ *pulsar.ProducerMessage, err error) {
+		timer.Stop()
+		report(err)
+	})
 }
 
 func (p *Producer) close() {
@@ -121,7 +158,8 @@ type Output struct {
 // again. One input can have many outputs, and many inputs can share them.
 //
 // Write returns before the outputs are confirmed. It waits only while a
-// producer's queue is full, until ctx ends, which counts as a failed output.
+// producer's queue is full, until ctx ends or the send timeout passes, which
+// count as a failed output.
 //
 // An error means that the call itself was wrong or too late: nothing was sent
 // and the inputs were not touched. For an input without outputs, use Drop.

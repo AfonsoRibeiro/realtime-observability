@@ -100,7 +100,7 @@ func newFixture() *fixture {
 	logger := slog.New(slog.DiscardHandler)
 	f.client = newClient(&fakeClient{}, logger, Options{Metrics: f.metrics})
 	f.consumer = newConsumer(f.rawConsumer, logger, f.metrics.consumer("example"))
-	f.producer = newProducer(f.rawProducer, logger, f.metrics.producer("example-topic"))
+	f.producer = newProducer(f.rawProducer, logger, f.metrics.producer("example-topic"), time.Minute)
 	f.client.consumers = []*Consumer{f.consumer}
 	f.client.producers = []*Producer{f.producer}
 	return f
@@ -277,6 +277,39 @@ func TestFullQueueStopsWaitingWithTheContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.expectHistory(t, "nack:a")
+}
+
+func TestUnansweredOutputFails(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.producer.deadline = 20 * time.Millisecond
+	f.write(t, []*Input{f.receive(t, "a")}, 1)
+	eventually(t, time.Second, "the redelivery", func() bool { return f.rawConsumer.history() == "nack:a" })
+	f.rawProducer.answer(nil) // too late to count
+	f.expectHistory(t, "nack:a")
+	f.expectMetrics(t, 1, 0, 1, 0, 0, 1, 0)
+
+	// The deadline also ends the wait for a queue that stays full.
+	f.rawProducer.pending = make(chan sendCallback)
+	f.write(t, []*Input{f.receive(t, "b")}, 1)
+	f.expectHistory(t, "nack:a nack:b")
+}
+
+type closedProducer struct{ fakeProducer }
+
+func (*closedProducer) SendAsync(context.Context, *pulsar.ProducerMessage, sendCallback) {
+	closed := make(chan int)
+	close(closed)
+	closed <- 1
+}
+
+func TestProducerClosedByTheClientWhileSending(t *testing.T) {
+	t.Parallel()
+	f := newFixture()
+	f.producer.raw = &closedProducer{}
+	f.write(t, []*Input{f.receive(t, "a")}, 1)
+	f.expectHistory(t, "nack:a")
+	f.expectMetrics(t, 1, 0, 1, 0, 0, 1, 0)
 }
 
 func TestShutdownWaitsForMessagesInProgress(t *testing.T) {

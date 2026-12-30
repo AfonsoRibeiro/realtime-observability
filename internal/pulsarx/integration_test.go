@@ -266,12 +266,20 @@ func TestIntegrationRenewedCertificate(t *testing.T) {
 func TestIntegrationFailedOutputIsRedelivered(t *testing.T) {
 	t.Parallel()
 	inputTopic, outputTopic := names(t)
-	client := connect(t, broker.settings(t, broker.encrypted), testOptions(&logBuffer{}))
+	logs := &logBuffer{}
+	client := connect(t, broker.settings(t, broker.encrypted), testOptions(logs))
 	publish(t, client, inputTopic, "hello")
 	consumer := subscribe(t, client, inputTopic)
 	good := produceTo(t, client, outputTopic)
 	bad := produceTo(t, client, outputTopic+"-refused")
 	broker.terminate(t, outputTopic+"-refused")
+	// Pulsar's client (v0.21.0) has a data race between closing the producer of a
+	// terminated topic and sending to it, which the race detector would report
+	// here. TestUnansweredOutputFails and TestProducerClosedByTheClientWhileSending
+	// cover what happens to our messages in that moment.
+	eventually(t, 10*time.Second, "the client to notice", func() bool {
+		return strings.Contains(logs.String(), "Closing producer")
+	})
 
 	first := receive(t, consumer)
 	write(t, first, text(good, "one"), text(bad, "two"))
