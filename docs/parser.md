@@ -65,12 +65,12 @@ A failure would happen again on every try, so failed messages are never retried.
 
 A message in the error topic has the same content, key, properties and event time, plus:
 
-If that is larger than Pulsar accepts, because the original is almost too large by itself, it is written without the reason. If it still does not fit, it is dropped, counted and logged as if there were no error topic.
-
 | Property | Meaning |
 |---|---|
 | `parser-error-reason` | What went wrong, up to 1000 bytes. It can contain parts of the message. Missing if there was no room for it. |
 | `parser-error-filter` | The filter that failed. Missing if the message is not valid JSON. |
+
+If that is larger than Pulsar accepts, because the original is almost too large by itself, it is written without the reason. If it still does not fit, it is dropped, counted and logged as if there were no error topic.
 
 Each failure is logged with the topic, message ID, filter and a reason. The logs never contain message content, so their reason is shorter than the one in the error topic. At most 100 failures are logged every 10 seconds, followed by how many were left out. The metrics count all of them.
 
@@ -103,6 +103,11 @@ Every setting can also be an environment variable. The connections, logs and por
 | `MAX_RESULTS_MB` | `50` | Largest size of all the results of one filter for one message, in MB |
 
 Topics must be written in full, such as `persistent://tenant/namespace/topic`.
+
+In Pulsar, the destination and error topics must have:
+
+- **No size limit of their own** (`maxMessageSize` in the topic policies). The parser cannot see that limit. After one message above it, the same messages are delivered and written again and again, until the limit is removed and the parser is restarted.
+- **Deduplication off**, which is the default. Otherwise Pulsar can take new results for repeated ones and discard them, so results could be lost without any error.
 
 The parser refuses to start if `DEST_TOPIC` or `ERROR_TOPIC` is also one of `SOURCE_TOPICS` and both connections have the same address, because it would read its own output. A topic and one of its partitions count as the same. Two different names for the same Pulsar server are not recognised.
 

@@ -350,8 +350,6 @@ func TestIntegrationFailedOutputIsRedelivered(t *testing.T) {
 	expectBacklog(t, inputTopic, 0)
 }
 
-// The client closes the producer of a terminated topic for good. That must be
-// noticed even if nothing is being written.
 // The client refuses a whole batch if it is too large. That includes "small", when
 // it is in one batch with "huge", and "large", because a batch repeats the
 // properties of its first message.
@@ -392,6 +390,8 @@ func TestIntegrationTooLargeBatchLosesNothing(t *testing.T) {
 	}
 }
 
+// The client closes the producer of a terminated topic for good. That must be
+// noticed even if nothing is being written.
 func TestIntegrationTerminatedTopicIsNoticedWhenIdle(t *testing.T) {
 	t.Parallel()
 	_, outputTopic := names(t)
